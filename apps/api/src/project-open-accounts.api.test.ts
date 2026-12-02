@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { io as connect, type Socket } from 'socket.io-client';
 import { Store } from './db.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -12,7 +11,7 @@ const avatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HA
 function fixture() {
   const store = new Store(':memory:');
   store.initializeAdministrator({ username: 'test-admin', password: 'admin-password' });
-  const application = createApplication({ store, im: new MockImGateway() });
+  const application = createApplication({ store });
   cleanups.push(() => new Promise<void>(resolve => application.io.close(() => resolve())));
   const project = store.createProject({ name: '开放账号项目', idleTimeoutMinutes: 20 });
   const key = store.createProjectAccessKey(project.id, '外部系统');
@@ -119,7 +118,7 @@ describe('unified project account open API', () => {
     const { app, store, project, path, create, key } = fixture();
     const ai = await create('ROBOT').expect(201);
     const other = store.createProject({ name: '隔离项目', idleTimeoutMinutes: 20 });
-    const outsider = store.createAccount({ projectId: other.id, username: 'outsider', displayName: '其他客服', role: 'AGENT', password: 'agent-password' }).account;
+    const outsider = store.createAccount({ projectId: other.id, username: 'outsider', displayName: '其他成员', role: 'AGENT', password: 'agent-password' }).account;
     for (const [method, suffix] of [['get', ''], ['post', ''], ['get', `/${ai.body.account.id}`], ['patch', `/${ai.body.account.id}`]] as const) {
       await request(app)[method](path + suffix).expect(401);
       await request(app)[method](path + suffix).set('x-api-key', ai.body.apiKey).expect(401);
@@ -146,7 +145,7 @@ describe('unified project account open API', () => {
     const legacyList = await request(app).get(legacy).set('x-project-key', key.apiKey).expect(200);
     expect(legacyList.body.robots).toHaveLength(1);
     await request(app).get(`${legacy}/${agent.body.account.id}`).set('x-project-key', key.apiKey).expect(404);
-    await request(app).patch(`${legacy}/${agent.body.account.id}`).set('x-project-key', key.apiKey).send({ displayName: '不可修改客服' }).expect(404);
+    await request(app).patch(`${legacy}/${agent.body.account.id}`).set('x-project-key', key.apiKey).send({ displayName: '不可修改成员' }).expect(404);
     const all = await request(app).get(path).set('x-project-key', key.apiKey).expect(200);
     expect(all.body.accounts).toHaveLength(2);
   });

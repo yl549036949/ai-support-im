@@ -1,5 +1,4 @@
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import { Server as SocketServer } from 'socket.io';
@@ -7,8 +6,12 @@ import { z, ZodError } from 'zod';
 import QRCode from 'qrcode';
 import { Store, BusinessError } from './db.js';
 import { APPROVAL_OTHER_OPTION } from './approval.js';
-import { createImGateway, type ImGateway } from './openim.js';
-import type { Account, Project, Ticket, TicketStatus } from './types.js';
+import { hasPermission, canReadTicket, canReceive, permissionCatalog } from './permissions.js';
+import { RoleError } from './roles.js';
+import { FileError } from './files.js';
+import { FileStorage } from './file-storage.js';
+import { registerFileRoutes } from './file-routes.js';
+import type { Account, Project, Ticket } from './types.js';
 import {
   assertWebhookConfiguration, createSigningSecret, encryptSigningSecret, decryptSigningSecret, validateWebhookUrl, WEBHOOK_EVENT_TYPES, WebhookDispatcher,
 } from './webhooks.js';
@@ -48,16 +51,26 @@ const avatarSchema = z.string().max(280000).refine(value => {
     : match[1] === 'jpeg' ? bytes[0] === 255 && bytes[1] === 216
     : bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WEBP');
 }, '请上传 200KB 以内的 PNG、JPEG 或 WebP 图片').nullable().optional();
+const descriptionSchema = z.string().trim().max(1000).optional();
+const accountDirectoryPageSchema = z.object({
+  keyword: z.string().trim().max(200).default(''),
+  page: z.coerce.number().int().min(1).max(1000000).default(1),
+  pageSize: z.coerce.number().int().min(1).max(50).default(10),
+});
 const accountSchema = z.object({
+  roleId: z.string().uuid().optional(), roleType: z.enum(['MEMBER', 'AI']).optional(),
+  description: descriptionSchema,
   username: z.string().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/),
   displayName: z.string().min(1).max(40),
   role: z.enum(['ROBOT', 'AGENT']),
   password: z.string().min(6).max(100).optional(),
   avatarUrl: avatarSchema,
 }).superRefine((value, context) => {
-  if (value.role === 'AGENT' && !value.password) context.addIssue({ code: 'custom', message: '客服账号必须设置至少 6 位密码', path: ['password'] });
+  if (value.role === 'AGENT' && !value.password) context.addIssue({ code: 'custom', message: '企业成员账号必须设置至少 6 位密码', path: ['password'] });
 });
 const accountUpdateSchema = z.object({
+  roleId: z.string().uuid().optional(),
+  description: descriptionSchema,
   avatarUrl: avatarSchema,
   displayName: z.string().trim().min(1).max(40).optional(),
   status: z.enum(['ACTIVE', 'DISABLED']).optional(),
@@ -68,14 +81,18 @@ const projectAccountSchema = accountSchema.strict().superRefine((value, context)
     context.addIssue({ code: 'custom', message: 'AI 账号不使用登录密码', path: ['password'] });
   }
 });
+const attachmentIdsSchema = z.array(z.string().uuid()).max(10).default([]).refine(ids => new Set(ids).size === ids.length, '附件不能重复');
 const ticketSchema = z.object({ title: z.string().trim().min(1).max(120), content: z.string().trim().min(1).max(10_000),
+  attachmentIds: attachmentIdsSchema,
+  targetAccountId: z.string().uuid().optional(),
   type: z.enum(['CHAT', 'APPROVAL']).default('CHAT'), options: z.array(z.string().trim().min(1).max(200)).min(2).max(11).optional(),
 }).superRefine((value, ctx) => {
   const businessOptions = value.options?.filter(option => option !== APPROVAL_OTHER_OPTION);
   if (value.type === 'APPROVAL' && (!businessOptions || businessOptions.length < 2 || businessOptions.length > 10 || new Set(businessOptions).size !== businessOptions.length)) ctx.addIssue({ code: 'custom', message: '审批工单需要 2–10 个不重复的业务选项，“其他”由系统统一提供', path: ['options'] });
   if (value.type === 'CHAT' && value.options) ctx.addIssue({ code: 'custom', message: '对话工单不支持审批选项', path: ['options'] });
 });
-const messageSchema = z.object({ content: z.string().trim().min(1).max(10_000) });
+const messageSchema = z.object({ content: z.string().trim().max(10_000).default(''), attachmentIds: attachmentIdsSchema })
+  .refine(value => Boolean(value.content || value.attachmentIds.length), '请输入消息或添加附件');
 const closeTicketSchema = z.preprocess(value => value ?? {}, z.object({
   message: z.preprocess(
     value => typeof value === 'string' ? value : '',
@@ -99,13 +116,17 @@ const webhookUpdateSchema = webhookSchema.partial().extend({ status: z.enum(['AC
 const projectAccessKeySchema = z.object({ name: z.string().trim().min(1).max(60) });
 const projectAccessKeyUpdateSchema = z.object({ status: z.enum(['ACTIVE', 'DISABLED']) });
 const projectRobotSchema = z.object({
+  roleId: z.string().uuid().optional(),
+  description: descriptionSchema,
   username: z.string().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/),
   displayName: z.string().min(1).max(40),
 });
 const projectRobotUpdateSchema = z.object({
+  roleId: z.string().uuid().optional(),
+  description: descriptionSchema,
   displayName: z.string().trim().min(1).max(40).optional(),
   status: z.enum(['ACTIVE', 'DISABLED']).optional(),
-}).strict().refine(value => value.displayName !== undefined || value.status !== undefined, { message: '至少修改一个字段' });
+}).strict().refine(value => Object.values(value).some(item => item !== undefined), { message: '至少修改一个字段' });
 
 function bearer(req: Request): string | null {
   const value = req.headers.authorization;
@@ -118,22 +139,48 @@ function routeParam(req: Request, name: string): string {
   return value;
 }
 
-export function createApplication(options?: { store?: Store; im?: ImGateway; webhookDispatcher?: WebhookDispatcher }) {
+function normalizeAccountInput(body: unknown) {
+  if (!body || typeof body !== 'object') return body;
+  const value = body as Record<string, unknown>;
+  const role = value.roleType === 'MEMBER' ? 'AGENT' : value.roleType === 'AI' ? 'ROBOT' : undefined;
+  if (role && value.role && role !== value.role) throw new HttpError(400, '角色类型字段不一致', 'ROLE_TYPE_MISMATCH');
+  return role ? { ...value, role } : value;
+}
+const roleSchema = z.object({ name: z.string().trim().min(1).max(60), roleType: z.enum(['MEMBER', 'AI']),
+  description: z.string().trim().max(1000).default(''), permissions: z.array(z.string()).max(100), isDefault: z.boolean().optional() }).strict();
+
+export function createApplication(options?: { store?: Store; webhookDispatcher?: WebhookDispatcher; uploadDirectory?: string }) {
   assertWebhookConfiguration();
   const store = options?.store ?? new Store(process.env.DATABASE_PATH ?? './data/dev.sqlite');
   store.initializeAdministrator({ username: process.env.INITIAL_ADMIN_USERNAME, password: process.env.INITIAL_ADMIN_PASSWORD });
-  const im = options?.im ?? createImGateway();
   const app = express();
   const httpServer = createServer(app);
   const allowedOrigin = process.env.WEB_ORIGIN ?? 'http://localhost:5173';
   const io = new SocketServer(httpServer, { cors: { origin: allowedOrigin } });
   const webhookDispatcher = options?.webhookDispatcher ?? new WebhookDispatcher(store);
+  const fileStorage = new FileStorage(store.files, options?.uploadDirectory ?? process.env.FILE_STORAGE_PATH ?? './data/uploads');
   const onlineAgentConnections = new Map<string, number>();
   function notifyAccountProfile(account: Account) {
-    const { id, projectId, displayName, avatarUrl, avatarColor } = account;
+    const { id, projectId, displayName, description, avatarUrl, avatarColor } = account;
     const rooms = ['admins', `account:${id}`];
     if (projectId) rooms.push(`project:${projectId}`);
-    io.to(rooms).emit('account.profile.updated', { id, projectId, displayName, avatarUrl, avatarColor });
+    io.to(rooms).emit('account.profile.updated', { id, projectId, displayName, description, avatarUrl, avatarColor });
+    refreshAccountAccess([id]);
+  }
+  function requirePermission(account: Account, permission: string) {
+    if (!hasPermission(account, permission)) throw new HttpError(403, '当前角色没有此操作权限', 'PERMISSION_DENIED');
+  }
+  function refreshAccountAccess(ids: string[]) {
+    for (const socket of io.sockets.sockets.values()) {
+      if (!ids.includes((socket.data.account as Account).id)) continue;
+      const current = store.getAccount((socket.data.account as Account).id);
+      if (!current || current.status !== 'ACTIVE') { socket.disconnect(true); continue; }
+      socket.data.account = current;
+      for (const room of socket.rooms) if (room.startsWith('ticket:') || room.startsWith('project:')) void socket.leave(room);
+      if (current.projectId && hasPermission(current, 'public.read')) void socket.join(`project:${current.projectId}`);
+      socket.emit('account.permissions.updated', { account: current });
+    }
+    io.to('admins').emit('roles.updated');
   }
   const attempts = new Map<string, { count: number; until: number }>();
   function throttle(key: string) {
@@ -175,32 +222,70 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
     next();
   }
 
+  function roleList(query: unknown) {
+    const input = z.object({ roleType: z.enum(['MEMBER', 'AI']).optional(), keyword: z.string().trim().max(200).default('') }).parse(query);
+    const keyword = input.keyword.toLowerCase();
+    return store.roles.list(input.roleType).filter(role => !keyword || [role.name, role.description].some(value => value.toLowerCase().includes(keyword)));
+  }
+  app.get('/api/roles', requireUser(['ADMIN']), (req, res, next) => {
+    try { res.json({ roles: roleList(req.query), permissionCatalog }); } catch (error) { next(error); }
+  });
+  app.post('/api/roles', requireUser(['ADMIN']), (req, res, next) => {
+    try { const role = store.roles.create(roleSchema.parse(req.body)); refreshAccountAccess([]); res.status(201).json({ role }); } catch (error) { next(error); }
+  });
+  app.patch('/api/roles/:roleId', requireUser(['ADMIN']), (req, res, next) => {
+    try {
+      const input = roleSchema.omit({ roleType: true }).partial().strict().refine(value => Object.values(value).some(item => item !== undefined), '至少修改一个字段').parse(req.body);
+      const role = store.roles.update(routeParam(req, 'roleId'), input);
+      refreshAccountAccess((store.db.prepare("SELECT id FROM accounts WHERE role_id = ? AND status <> 'DELETED'").all(role.id) as Array<{ id: string }>).map(row => row.id));
+      res.json({ role });
+    } catch (error) { next(error); }
+  });
+  app.delete('/api/roles/:roleId', requireUser(['ADMIN']), (req, res, next) => {
+    try {
+      const input = z.object({ replacementRoleId: z.string().uuid().optional() }).strict().parse(req.body ?? {});
+      const affected = store.roles.delete(routeParam(req, 'roleId'), input.replacementRoleId); refreshAccountAccess(affected); res.status(204).end();
+    } catch (error) { next(error); }
+  });
+  app.get('/api/open/projects/:projectId/roles', requireProjectAccess, (req, res, next) => {
+    try { res.json({ roles: roleList(req.query).map(({ accountCount: _count, ...role }) => role), permissionCatalog }); } catch (error) { next(error); }
+  });
+
   function assertTicketAccess(ticket: Ticket | null, account: Account): Ticket {
     if (!ticket) throw new HttpError(404, '工单不存在', 'TICKET_NOT_FOUND');
-    if (account.role === 'ADMIN') return ticket;
-    if (account.role === 'ROBOT' && ticket.robotId === account.id) return ticket;
-    if (account.role === 'AGENT' && ticket.projectId === account.projectId && (!ticket.assigneeId || ticket.assigneeId === account.id)) return ticket;
+    if (canReadTicket(account, ticket)) return ticket;
     throw new HttpError(403, '无权访问该工单', 'FORBIDDEN');
   }
 
-  async function addTicketMessage(ticket: Ticket, sender: Account, content: string) {
+  function emitTicketEvent(event: string, ticket: Ticket, payload: unknown = ticket, extraAccountId?: string) {
+    for (const socket of io.sockets.sockets.values()) {
+      const account = store.getAccount((socket.data.account as Account).id);
+      if (!account || account.status !== 'ACTIVE') continue;
+      if (canReadTicket(account, ticket)) socket.emit(event, payload);
+      else if (event !== 'message.created' && (account.id === extraAccountId
+        || (account.projectId === ticket.projectId && hasPermission(account, 'ticket.read') && [ticket.initiatorId, ticket.assigneeId, ticket.targetAccountId].includes(account.id))
+        || (account.projectId === ticket.projectId && !ticket.targetAccountId && hasPermission(account, 'public.read')))) {
+        socket.emit(event, { id: ticket.id, status: ticket.status, assigneeId: ticket.assigneeId, targetAccountId: ticket.targetAccountId, initiatorId: ticket.initiatorId, transferred: ticket.transferred });
+      }
+    }
+  }
+
+  function requestKey(req: Request) { return z.string().trim().min(1).max(128).optional().parse(req.header('Idempotency-Key')); }
+  function requireFileSend(account: Account, ids: string[]) { if (ids.length) requirePermission(account, 'file.send'); }
+  function addTicketMessage(ticket: Ticket, sender: Account, input: z.infer<typeof messageSchema>, idempotencyKey?: string) {
     const senderType = sender.role === 'ROBOT' ? 'ROBOT' : 'AGENT';
     const message = store.addMessage({
       ticketId: ticket.id, senderId: sender.id, senderType,
-      senderName: sender.displayName, content,
+      senderName: sender.displayName, ...input, idempotencyKey,
     });
     if (!message) throw new HttpError(409, '工单已结束，请创建新工单', 'TICKET_CLOSED');
-    try {
-      await im.sendTicketMessage(store.getTicket(ticket.id)!, message, sender);
-    } catch (error) {
-      console.error('[openim] message delivery failed', error);
-    }
     const updatedTicket = store.getTicket(ticket.id)!;
-    io.to('admins').to(`ticket:${ticket.id}`).emit('message.created', { message, ticket: updatedTicket });
+    emitTicketEvent('message.created', updatedTicket, { message, ticket: updatedTicket });
     return { message, ticket: updatedTicket };
   }
 
-  app.get('/api/health', (_req, res) => res.json({ ok: true, imMode: process.env.IM_MODE ?? 'mock', time: new Date().toISOString() }));
+  app.get('/api/health', (_req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+  registerFileRoutes({ app, store, storage: fileStorage, requireUser, requireRobot, requirePermission, assertTicketAccess });
 
   app.post('/api/auth/login', (req, res, next) => {
     try {
@@ -232,7 +317,7 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
 
   app.patch('/api/account/settings', requireUser(['ADMIN', 'AGENT']), (req: RequestWithAccount, res, next) => {
     try {
-      const input = z.object({ displayName: z.string().trim().min(1).max(40).optional(), username: z.string().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/).optional(),
+      const input = z.object({ description: descriptionSchema, displayName: z.string().trim().min(1).max(40).optional(), username: z.string().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/).optional(),
         avatarUrl: avatarSchema, password: z.string().min(6).max(100).optional(), currentPassword: z.string().optional(), code: z.string().optional() }).strict().parse(req.body);
       if (input.username !== undefined && input.username !== req.account!.username) throw new HttpError(403, '登录账号创建后不可修改', 'USERNAME_IMMUTABLE');
       if (input.password) checkSensitive(req.account!, input.currentPassword ?? '', input.code);
@@ -249,7 +334,7 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
       if (req.account!.totpEnabled) throw new HttpError(409, '此账号已绑定谷歌验证码');
       throttle(`security:${req.account!.id}`);
       const secret = store.prepareTotp(req.account!.id);
-      const uri = `otpauth://totp/${encodeURIComponent(`AI Support:${req.account!.username}`)}?secret=${secret}&issuer=AI%20Support&algorithm=SHA1&digits=6&period=30`;
+      const uri = `otpauth://totp/${encodeURIComponent(`Blank Desk:${req.account!.username}`)}?secret=${secret}&issuer=Blank%20Desk&algorithm=SHA1&digits=6&period=30`;
       res.json({ secret, qrCode: await QRCode.toDataURL(uri), expiresIn: 600 });
     } catch (error) { next(error); }
   });
@@ -284,7 +369,7 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
       const result = store.deleteProject(routeParam(req, 'projectId'));
       if (result === 'NOT_FOUND') throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
       if (result === 'HAS_ACCOUNTS') {
-        throw new HttpError(409, '请先删除项目下的全部 AI 机器人和客服账号', 'PROJECT_HAS_ACCOUNTS');
+        throw new HttpError(409, '请先删除项目下的全部 AI 机器人和企业成员账号', 'PROJECT_HAS_ACCOUNTS');
       }
       res.status(204).end();
     } catch (error) { next(error); }
@@ -333,16 +418,13 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
     } catch (error) { next(error); }
   });
 
-  app.post('/api/projects/:projectId/accounts', requireUser(['ADMIN']), async (req, res, next) => {
+  app.post('/api/projects/:projectId/accounts', requireUser(['ADMIN']), (req, res, next) => {
     try {
       const project = store.getProject(routeParam(req, 'projectId'));
       if (!project) throw new HttpError(404, '项目不存在');
-      const input = accountSchema.parse(req.body);
+      const input = accountSchema.parse(normalizeAccountInput(req.body));
       const result = store.createAccount({ projectId: project.id, ...input });
-      let imWarning: string | undefined;
-      try { await im.registerUser(result.account); }
-      catch (error) { imWarning = error instanceof Error ? error.message : String(error); }
-      res.status(201).json({ ...result, imWarning });
+      res.status(201).json(result);
     } catch (error) { next(error); }
   });
 
@@ -523,25 +605,20 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
 
   app.get('/api/open/projects/:projectId/accounts', requireProjectAccess, (req: RequestWithAccount, res, next) => {
     try {
-      const { role } = z.object({ role: z.enum(['ROBOT', 'AGENT']).optional() }).strict().parse(req.query);
+      const { role, roleType, roleId, keyword } = z.object({ role: z.enum(['ROBOT', 'AGENT']).optional(), roleType: z.enum(['MEMBER', 'AI']).optional(), roleId: z.string().uuid().optional(), keyword: z.string().trim().max(200).default('') }).strict().parse(req.query);
       const accounts = store.listAccounts(req.project!.id)
-        .filter(account => ['ROBOT', 'AGENT'].includes(account.role) && (!role || account.role === role));
+        .filter(account => ['ROBOT', 'AGENT'].includes(account.role) && (!role || account.role === role) && (!roleType || account.roleType === roleType)
+          && (!roleId || account.roleId === roleId) && (!keyword || [account.username, account.displayName, account.description, account.roleInfo?.name ?? '', account.roleInfo?.description ?? ''].some(value => value.toLowerCase().includes(keyword.toLowerCase()))));
       res.json({ accounts });
     } catch (error) { next(error); }
   });
 
-  app.post('/api/open/projects/:projectId/accounts', requireProjectAccess, async (req: RequestWithAccount, res, next) => {
+  app.post('/api/open/projects/:projectId/accounts', requireProjectAccess, (req: RequestWithAccount, res, next) => {
     try {
-      const input = projectAccountSchema.parse(req.body);
+      const input = projectAccountSchema.parse(normalizeAccountInput(req.body));
       if (store.getAccountByUsername(input.username)) throw new HttpError(409, '账号已存在', 'ACCOUNT_USERNAME_EXISTS');
       const result = store.createAccount({ projectId: req.project!.id, ...input });
-      let warning: string | undefined;
-      try { await im.registerUser(result.account); }
-      catch (error) {
-        console.error('[account] profile synchronization failed', error);
-        warning = '账号已创建，资料同步暂未完成';
-      }
-      res.status(201).json({ ...result, warning });
+      res.status(201).json(result);
     } catch (error) { next(error); }
   });
 
@@ -570,15 +647,12 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
     res.json({ robots: store.listProjectRobots(req.project!.id) });
   });
 
-  app.post('/api/open/projects/:projectId/robots', requireProjectAccess, async (req: RequestWithAccount, res, next) => {
+  app.post('/api/open/projects/:projectId/robots', requireProjectAccess, (req: RequestWithAccount, res, next) => {
     try {
       const input = projectRobotSchema.parse(req.body);
       if (store.getAccountByUsername(input.username)) throw new HttpError(409, 'AI 账号已存在', 'ROBOT_USERNAME_EXISTS');
       const result = store.createAccount({ projectId: req.project!.id, role: 'ROBOT', ...input });
-      let imWarning: string | undefined;
-      try { await im.registerUser(result.account); }
-      catch (error) { imWarning = error instanceof Error ? error.message : String(error); }
-      res.status(201).json({ robot: result.account, apiKey: result.apiKey, imWarning });
+      res.status(201).json({ robot: result.account, apiKey: result.apiKey });
     } catch (error) { next(error); }
   });
 
@@ -595,6 +669,7 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
       const input = projectRobotUpdateSchema.parse(req.body);
       const robot = store.updateProjectRobot(routeParam(req, 'robotId'), req.project!.id, input);
       if (!robot) throw new HttpError(404, 'AI 账号不存在', 'ROBOT_NOT_FOUND');
+      notifyAccountProfile(robot);
       res.json({ robot });
     } catch (error) { next(error); }
   });
@@ -661,13 +736,51 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
     res.json({ tickets: store.listTickets({ projectId }) });
   });
 
+  function notifyTicketCreated(ticket: Ticket) {
+    emitTicketEvent('ticket.created', ticket);
+  }
+
+  function accountDirectory(projectId: string, query: unknown, viewer: Account) {
+    const input = z.object({ keyword: z.string().trim().max(200).default(''), role: z.enum(['ROBOT', 'AGENT']).optional(), roleType: z.enum(['MEMBER', 'AI']).optional(), roleId: z.string().uuid().optional() }).parse(query);
+    const project = store.getProject(projectId);
+    if (!project || project.status !== 'ACTIVE') throw new HttpError(403, '项目不可用', 'PROJECT_DISABLED');
+    const keyword = input.keyword.toLowerCase();
+    const role = input.roleType ? input.roleType === 'AI' ? 'ROBOT' : 'AGENT' : input.role;
+    if (input.roleType && input.role && role !== input.role) throw new HttpError(400, '角色类型字段不一致', 'ROLE_TYPE_MISMATCH');
+    const allowed = (kind: string) => hasPermission(viewer, kind === 'ROBOT' ? 'directory.ai' : 'directory.member');
+    if (role && !allowed(role)) throw new HttpError(403, '当前角色没有搜索该类型账号的权限', 'PERMISSION_DENIED');
+    if (!role && !allowed('AGENT') && !allowed('ROBOT')) throw new HttpError(403, '当前角色没有搜索账号的权限', 'PERMISSION_DENIED');
+    return store.listAccounts(projectId).filter(account => account.status === 'ACTIVE' && ['ROBOT', 'AGENT'].includes(account.role)
+      && account.id !== viewer.id && allowed(account.role) && (!role || role === account.role) && (!input.roleId || input.roleId === account.roleId)
+      && (canReceive(account, 'CHAT') || canReceive(account, 'APPROVAL'))
+      && (!keyword || [account.username, account.displayName, account.description, account.roleInfo?.name ?? '', account.roleInfo?.description ?? ''].some(value => value.toLowerCase().includes(keyword))))
+      .map(({ id, projectId, username, displayName, description, role, avatarUrl, avatarColor, roleType, roleId, roleInfo, capabilities }) => ({ id, projectId, username, displayName, description, role, avatarUrl, avatarColor, roleType, roleId, roleInfo, capabilities }));
+  }
+
+  app.get('/api/ai/projects/:projectId/accounts', requireRobot, (req: RequestWithAccount, res, next) => {
+    try {
+      if (req.account!.projectId !== routeParam(req, 'projectId')) throw new HttpError(403, '无权查询其他项目', 'FORBIDDEN');
+      res.json({ accounts: accountDirectory(req.account!.projectId!, req.query, req.account!) });
+    } catch (error) { next(error); }
+  });
+
+  app.get('/api/ai/tickets', requireRobot, (req: RequestWithAccount, res, next) => {
+    try {
+      requirePermission(req.account!, 'ai.read');
+      const input = z.object({ direction: z.enum(['incoming', 'outgoing']).optional(), status: z.enum(['WAITING', 'PROCESSING', 'CLOSED_MANUAL', 'CLOSED_TIMEOUT', 'CLOSED']).optional(),
+        keyword: z.string().trim().max(200).default(''), page: z.coerce.number().int().min(1).max(1000000).default(1), pageSize: z.coerce.number().int().min(1).max(50).default(10) }).parse(req.query);
+      res.json(store.listAiTicketPage({ ...input, projectId: req.account!.projectId!, robotId: req.account!.id }));
+    } catch (error) { next(error); }
+  });
+
   app.post('/api/ai/projects/:projectId/tickets', requireRobot, (req: RequestWithAccount, res, next) => {
     try {
       const robot = req.account!;
       if (robot.projectId !== routeParam(req, 'projectId')) throw new HttpError(403, 'API Key 不属于该项目');
       const input = ticketSchema.parse(req.body);
-      const result = store.createTicket({ projectId: robot.projectId, robotId: robot.id, ...input });
-      io.to('admins').to(`project:${robot.projectId}`).emit('ticket.created', result.ticket);
+      requireFileSend(robot, input.attachmentIds);
+      const result = store.createTicket({ projectId: robot.projectId, robotId: robot.id, ...input, idempotencyKey: requestKey(req) });
+      notifyTicketCreated(result.ticket);
       res.status(201).json(result);
     } catch (error) { next(error); }
   });
@@ -679,16 +792,35 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
     } catch (error) { next(error); }
   });
 
-  app.post('/api/ai/tickets/:ticketId/messages', requireRobot, async (req: RequestWithAccount, res, next) => {
+  app.post('/api/ai/tickets/:ticketId/messages', requireRobot, (req: RequestWithAccount, res, next) => {
     try {
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
+      if (ticket.type === 'APPROVAL' && ticket.initiatorId !== req.account!.id) throw new HttpError(409, '接收方须提交审批结论', 'APPROVAL_DECISION_REQUIRED');
+      requirePermission(req.account!, ticket.type === 'APPROVAL' ? 'ai.context' : 'ai.reply');
       const input = messageSchema.parse(req.body);
-      res.status(201).json(await addTicketMessage(ticket, req.account!, input.content));
+      requireFileSend(req.account!, input.attachmentIds);
+      res.status(201).json(addTicketMessage(ticket, req.account!, input, requestKey(req)));
     } catch (error) { next(error); }
   });
 
-  app.post('/api/ai/tickets/:ticketId/close', requireRobot, async (req: RequestWithAccount, res, next) => {
+  app.post('/api/ai/tickets/:ticketId/decision', requireRobot, (req: RequestWithAccount, res, next) => {
     try {
+      requirePermission(req.account!, 'ai.decide');
+      const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
+      const input = z.object({ option: z.string().trim().min(1).max(200), input: z.string().trim().max(2000).default(''), attachmentIds: attachmentIdsSchema }).strict().parse(req.body);
+      requireFileSend(req.account!, input.attachmentIds);
+      if (ticket.targetAccountId !== req.account!.id || ticket.assigneeId !== req.account!.id) throw new HttpError(403, '仅指定接收 AI 可审批', 'FORBIDDEN');
+      const result = store.decideTicket(ticket.id, req.account!, input.option, input.input, input.attachmentIds, requestKey(req));
+      if (!result) throw new HttpError(409, '当前工单无法提交审批', 'DECISION_CONFLICT');
+      emitTicketEvent('message.created', result.ticket, result);
+      emitTicketEvent('ticket.closed', result.ticket);
+      res.json(result);
+    } catch (error) { next(error); }
+  });
+
+  app.post('/api/ai/tickets/:ticketId/close', requireRobot, (req: RequestWithAccount, res, next) => {
+    try {
+      requirePermission(req.account!, 'ai.close');
       const input = closeTicketSchema.parse(req.body);
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
       if (ticket.status === 'CLOSED_MANUAL' || ticket.status === 'CLOSED_TIMEOUT') {
@@ -707,10 +839,8 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
         }
         throw new HttpError(409, '工单无法结束', 'TICKET_CLOSE_CONFLICT');
       }
-      try { await im.sendTicketMessage(result.ticket, result.message, req.account!); }
-      catch (error) { console.error('[openim] AI close message delivery failed', error); }
-      io.to('admins').to(`project:${result.ticket.projectId}`).to(`ticket:${result.ticket.id}`).emit('message.created', result);
-      io.to('admins').to(`project:${result.ticket.projectId}`).to(`ticket:${result.ticket.id}`).emit('ticket.closed', result.ticket);
+      emitTicketEvent('message.created', result.ticket, result);
+      emitTicketEvent('ticket.closed', result.ticket);
       return res.json({ ...result, alreadyClosed: false });
     } catch (error) { return next(error); }
   });
@@ -723,6 +853,32 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
     if (requestedProject && !store.getProject(requestedProject)) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
     return requestedProject;
   }
+
+  app.get('/api/collaboration/accounts', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
+    try {
+      requirePermission(req.account!, 'ticket.create');
+      const { projectId: requested, ...input } = accountDirectoryPageSchema.extend({ projectId: z.string().uuid().optional(), role: z.literal('ROBOT').optional() }).parse(req.query);
+      const projectId = operatorProject(req.account!, requested);
+      if (!projectId) throw new HttpError(400, '请选择项目', 'PROJECT_REQUIRED');
+      if (store.getProject(projectId)?.status !== 'ACTIVE') throw new HttpError(403, '项目不可用', 'PROJECT_DISABLED');
+      const result = store.listAccountDirectoryPage({ ...input, role: 'ROBOT', ticketType: 'CHAT', projectId, excludeIds: [req.account!.id] });
+      res.json({ ...result, accounts: result.accounts.map(account => ({ ...account, projectId })) });
+    } catch (error) { next(error); }
+  });
+
+  app.post('/api/tickets', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
+    try {
+      requirePermission(req.account!, 'ticket.create');
+      const input = z.object({ projectId: z.string().uuid().optional(), targetAccountId: z.string().uuid(), title: ticketSchema.shape.title,
+        content: ticketSchema.shape.content, attachmentIds: attachmentIdsSchema, type: z.literal('CHAT').default('CHAT') }).strict().parse(req.body);
+      const projectId = operatorProject(req.account!, input.projectId);
+      if (!projectId) throw new HttpError(400, '请选择项目', 'PROJECT_REQUIRED');
+      requireFileSend(req.account!, input.attachmentIds);
+      const result = store.createTicket({ ...input, projectId, robotId: input.targetAccountId, initiatorId: req.account!.id, idempotencyKey: requestKey(req) });
+      notifyTicketCreated(result.ticket);
+      res.status(201).json(result);
+    } catch (error) { next(error); }
+  });
 
   app.get('/api/tickets', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
     try {
@@ -743,55 +899,58 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
   app.get('/api/tickets/:ticketId', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
     try {
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
-      res.json({ ticket: store.listTickets({ projectId: ticket.projectId }).find(item => item.id === ticket.id)!, messages: store.listMessages(ticket.id) });
+      res.json({ ticket: store.getTicketView(ticket.id)!, messages: store.listMessages(ticket.id) });
     } catch (error) { next(error); }
   });
 
-  app.post('/api/tickets/:ticketId/accept', requireUser(['AGENT', 'ADMIN']), async (req: RequestWithAccount, res, next) => {
+  app.post('/api/tickets/:ticketId/accept', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
     const agent = req.account!;
     const before = store.getTicket(routeParam(req, 'ticketId'));
     try {
       if (!before || (agent.role !== 'ADMIN' && before.projectId !== agent.projectId)) throw new HttpError(404, '工单不存在');
-      const groupId = `ticket_${before.id}_${randomUUID().slice(0, 8)}`;
-      const ticket = store.acceptTicket(before.id, agent.id, groupId);
-      if (!ticket) throw new HttpError(409, '工单已由其他客服开始处理', 'TICKET_ALREADY_ACCEPTED');
-      const robot = store.getAccount(ticket.robotId)!;
-      try {
-        if (agent.role === 'ADMIN') await im.registerUser(agent);
-        await im.createTicketGroup(ticket, robot, agent);
-        const initialMessage = store.listMessages(ticket.id)[0];
-        if (initialMessage) await im.sendTicketMessage(ticket, initialMessage, robot);
-      } catch (error) {
-        store.releaseTicket(ticket.id, agent.id);
-        store.db.prepare('UPDATE tickets SET assignee_id = ?, transferred = ?, waiting_expires_at = ? WHERE id = ? AND status = ?')
-          .run(before.assigneeId, before.transferred ? 1 : 0, before.waitingExpiresAt, ticket.id, 'WAITING');
-        throw new HttpError(502, error instanceof Error ? error.message : 'OpenIM 建群失败', 'IM_GROUP_CREATE_FAILED');
-      }
+      requirePermission(agent, before.type === 'CHAT' ? 'chat.accept' : 'approval.accept');
+      if (!before.assigneeId) requirePermission(agent, 'public.read');
+      const ticket = store.acceptTicket(before.id, agent.id);
+      if (!ticket) throw new HttpError(409, '工单已由其他企业成员开始处理', 'TICKET_ALREADY_ACCEPTED');
       store.enqueueWebhookEvent({
         projectId: ticket.projectId, ticketId: ticket.id, robotId: ticket.robotId, eventType: 'ticket.processing',
         data: { ticket, agent: { id: agent.id, displayName: agent.displayName } },
       });
-      io.to('admins').to(`project:${ticket.projectId}`).to(`ticket:${ticket.id}`).emit('ticket.accepted', ticket);
+      emitTicketEvent('ticket.accepted', ticket);
       res.json({ ticket });
     } catch (error) { next(error); }
   });
 
-  app.post('/api/tickets/:ticketId/messages', requireUser(['AGENT', 'ADMIN']), async (req: RequestWithAccount, res, next) => {
+  app.post('/api/tickets/:ticketId/messages', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
     try {
+      requirePermission(req.account!, 'chat.reply');
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
-      if (ticket.assigneeId !== req.account!.id) throw new HttpError(403, '仅处理该工单的客服可以回复');
+      if (ticket.assigneeId !== req.account!.id && ticket.initiatorId !== req.account!.id) throw new HttpError(403, '仅工单参与者可以回复');
       if (ticket.type === 'APPROVAL') throw new HttpError(409, '请通过审批卡片提交处理结果', 'APPROVAL_DECISION_REQUIRED');
       const input = messageSchema.parse(req.body);
-      res.status(201).json(await addTicketMessage(ticket, req.account!, input.content));
+      requireFileSend(req.account!, input.attachmentIds);
+      res.status(201).json(addTicketMessage(ticket, req.account!, input, requestKey(req)));
     } catch (error) { next(error); }
   });
 
   app.get('/api/agents', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
     try {
+      requirePermission(req.account!, 'transfer.member');
       const { projectId: requestedProject } = z.object({ projectId: z.string().uuid().optional() }).parse(req.query);
       const projectId = operatorProject(req.account!, requestedProject);
       if (!projectId) throw new HttpError(400, '请选择工单所属项目', 'PROJECT_REQUIRED');
       res.json({ agents: store.listAccounts(projectId).filter(account => account.role === 'AGENT' && account.status === 'ACTIVE' && account.id !== req.account!.id) });
+    } catch (error) { next(error); }
+  });
+
+  app.get('/api/tickets/:ticketId/transfer-targets', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
+    try {
+      const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
+      if (ticket.status !== 'PROCESSING' || ticket.assigneeId !== req.account!.id) throw new HttpError(409, '仅当前处理企业成员可以转单', 'TICKET_ROUTE_CONFLICT');
+      const input = accountDirectoryPageSchema.extend({ role: z.enum(['ROBOT', 'AGENT']).optional() }).parse(req.query);
+      const allowedRoles = (['AGENT', 'ROBOT'] as const).filter(role => hasPermission(req.account!, role === 'AGENT' ? 'transfer.member' : 'transfer.ai'));
+      if (!allowedRoles.length || (input.role && !allowedRoles.includes(input.role))) throw new HttpError(403, '当前角色没有该转单权限', 'PERMISSION_DENIED');
+      res.json(store.listAccountDirectoryPage({ ...input, allowedRoles, ticketType: ticket.type, projectId: ticket.projectId, excludeIds: [req.account!.id, ticket.initiatorId] }));
     } catch (error) { next(error); }
   });
 
@@ -801,52 +960,47 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
         const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
         let target: Account | null = null;
         if (action === 'transfer') {
-          const input = z.object({ agentId: z.string().uuid() }).parse(req.body);
-          target = store.getAccount(input.agentId);
-          if (!target || target.role !== 'AGENT' || target.status !== 'ACTIVE' || target.projectId !== ticket.projectId || target.id === req.account!.id) throw new HttpError(400, '请选择同项目下的其他正常客服', 'INVALID_TRANSFER_TARGET');
+          const input = z.object({ targetAccountId: z.string().uuid().optional(), agentId: z.string().uuid().optional() }).strict()
+            .refine(value => Boolean(value.targetAccountId) !== Boolean(value.agentId), '请选择一个转单账号').parse(req.body);
+          target = store.getAccount(input.targetAccountId ?? input.agentId!);
+          if (!target || !['AGENT', 'ROBOT'].includes(target.role) || target.status !== 'ACTIVE' || target.projectId !== ticket.projectId
+            || target.id === req.account!.id || target.id === ticket.initiatorId) throw new HttpError(400, '请选择同项目其他正常企业成员或 AI，不能转回发起账号', 'INVALID_TRANSFER_TARGET');
+          requirePermission(req.account!, target.role === 'ROBOT' ? 'transfer.ai' : 'transfer.member');
+          if (!canReceive(target, ticket.type)) throw new HttpError(409, '接收账号未开启该类型工单的处理权限', 'TARGET_PERMISSION_DENIED');
         }
+        if (action === 'release') requirePermission(req.account!, 'ticket.release');
         const result = store.routeTicket(ticket.id, req.account!, target);
-        if (!result) throw new HttpError(409, '仅当前处理客服可以转单或释放处理中工单', 'TICKET_ROUTE_CONFLICT');
+        if (!result) throw new HttpError(409, '仅当前处理企业成员可以转单或释放处理中工单', 'TICKET_ROUTE_CONFLICT');
         io.in(`ticket:${ticket.id}`).socketsLeave(`ticket:${ticket.id}`);
-        io.to('admins').to(`project:${ticket.projectId}`).emit('ticket.updated', result.ticket);
+        emitTicketEvent('ticket.updated', result.ticket, result.ticket, req.account!.id);
         res.json(result);
       } catch (error) { next(error); }
     });
   }
 
-  app.post('/api/tickets/:ticketId/decision', requireUser(['AGENT', 'ADMIN']), async (req: RequestWithAccount, res, next) => {
+  app.post('/api/tickets/:ticketId/decision', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
     try {
+      requirePermission(req.account!, 'approval.decide');
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
-      const input = z.object({ option: z.string().trim().min(1, '必须选择一项审批选项').max(200), input: z.string().trim().max(2000).default('') }).strict().parse(req.body);
-      const result = store.decideTicket(ticket.id, req.account!, input.option, input.input);
+      const input = z.object({ option: z.string().trim().min(1, '必须选择一项审批选项').max(200), input: z.string().trim().max(2000).default(''), attachmentIds: attachmentIdsSchema }).strict().parse(req.body);
+      requireFileSend(req.account!, input.attachmentIds);
+      const result = store.decideTicket(ticket.id, req.account!, input.option, input.input, input.attachmentIds, requestKey(req));
       if (!result) throw new HttpError(409, '当前工单无法提交审批', 'DECISION_CONFLICT');
-      io.to('admins').to(`project:${ticket.projectId}`).to(`ticket:${ticket.id}`).emit('message.created', result);
-      io.to('admins').to(`project:${ticket.projectId}`).to(`ticket:${ticket.id}`).emit('ticket.closed', result.ticket);
-      try { await im.sendTicketMessage(result.ticket, result.message, req.account!); } catch (error) { console.error('[openim] approval message failed', error); }
+      emitTicketEvent('message.created', result.ticket, result);
+      emitTicketEvent('ticket.closed', result.ticket);
       res.json(result);
     } catch (error) { next(error); }
   });
 
   app.post('/api/tickets/:ticketId/close', requireUser(['AGENT', 'ADMIN']), (req: RequestWithAccount, res, next) => {
     try {
+      requirePermission(req.account!, 'ticket.close');
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
-      const closed = store.closeTicket(ticket.id, 'CLOSED_MANUAL', '客服主动结束', req.account!.id);
+      const closed = ticket.initiatorId === req.account!.id ? store.closeTicketByInitiator(ticket.id, req.account!.id)
+        : store.closeTicket(ticket.id, 'CLOSED_MANUAL', '企业成员主动结束', req.account!.id);
       if (!closed) throw new HttpError(409, '工单已结束', 'TICKET_CLOSED');
-      io.to('admins').to(`project:${closed.projectId}`).to(`ticket:${closed.id}`).emit('ticket.closed', closed);
+      emitTicketEvent('ticket.closed', closed);
       res.json({ ticket: closed });
-    } catch (error) { next(error); }
-  });
-
-  // OpenIM can call this webhook after a group message. It is intentionally idempotent by serverMsgID.
-  app.post('/api/webhooks/openim/after-send-group', (req, res, next) => {
-    try {
-      const payload = z.object({
-        serverMsgID: z.string(), sendID: z.string(), groupID: z.string().optional(),
-        content: z.union([z.string(), z.record(z.string(), z.unknown())]), ex: z.string().optional(),
-      }).passthrough().parse(req.body);
-      // Direct SDK messaging is enabled in the next client-integration milestone.
-      // The endpoint is present now so OpenIM deployment configuration stays stable.
-      res.json({ actionCode: 0, errCode: 0, errMsg: '', errDlt: '', nextCode: 0, operationID: randomUUID(), received: payload.serverMsgID });
     } catch (error) { next(error); }
   });
 
@@ -870,7 +1024,8 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
     }
     socket.on('ticket.join', (ticketId: string) => {
       const ticket = store.getTicket(ticketId);
-      if (ticket && (account.role === 'ADMIN' || ticket.assigneeId === account.id || ticket.robotId === account.id)) {
+      const current = store.getAccount(account.id);
+      if (ticket && current && canReadTicket(current, ticket)) {
         socket.join(`ticket:${ticketId}`);
       }
     });
@@ -886,6 +1041,8 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
   });
 
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (error instanceof FileError) return res.status(error.status).json({ code: error.code, message: error.message });
+    if (error instanceof RoleError) return res.status(error.status).json({ code: error.code, message: error.message });
     if (error instanceof BusinessError) return res.status(409).json({ code: error.code, message: error.message });
     if (error instanceof ZodError) return res.status(400).json({ code: 'VALIDATION_ERROR', message: error.issues[0]?.message ?? '请求参数错误', issues: error.issues });
     if (error instanceof HttpError) return res.status(error.status).json({ code: error.code, message: error.message });
@@ -896,7 +1053,7 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
 
   const sweepInterval = setInterval(() => {
     for (const ticket of store.closeExpiredTickets()) {
-      io.to('admins').to(`project:${ticket.projectId}`).to(`ticket:${ticket.id}`).emit('ticket.closed', ticket);
+      emitTicketEvent('ticket.closed', ticket);
     }
   }, Number(process.env.TICKET_SWEEP_INTERVAL_MS ?? 5000));
   sweepInterval.unref();
@@ -906,5 +1063,8 @@ export function createApplication(options?: { store?: Store; im?: ImGateway; web
   }, Number(process.env.WEBHOOK_DISPATCH_INTERVAL_MS ?? 2000));
   webhookInterval.unref();
 
-  return { app, httpServer, io, store, im, webhookDispatcher };
+  const fileCleanupInterval = setInterval(() => { void fileStorage.clean().catch(error => console.error('[files] cleanup failed', error)); }, 60000);
+  fileCleanupInterval.unref();
+
+  return { app, httpServer, io, store, webhookDispatcher, fileStorage };
 }

@@ -2,13 +2,12 @@ import { describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
 import { seedTestData } from './test-support/fixtures.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 
 async function fixture() {
   const store = new Store(':memory:');
   seedTestData(store);
-  const application = createApplication({ store, im: new MockImGateway() });
+  const application = createApplication({ store });
   const login = await request(application.app).post('/api/auth/login').send({
     username: 'admin', password: 'admin123',
   });
@@ -87,7 +86,7 @@ describe('admin project and account management', () => {
     const agentResponse = await request(application.app)
       .post(`/api/projects/${projectId}/accounts`)
       .set('Authorization', authorization)
-      .send({ username: 'delete-me-agent', displayName: '待删除客服', role: 'AGENT', password: '123456' })
+      .send({ username: 'delete-me-agent', displayName: '待删除成员', role: 'AGENT', password: '123456' })
       .expect(201);
     const agentId = String(agentResponse.body.account.id);
 
@@ -145,12 +144,12 @@ describe('admin project and account management', () => {
       .send({ username: 'admin', password: 'admin123' })
       .expect(200);
     const agent = await request(application.app).post('/api/auth/login')
-      .send({ username: 'kefu1', password: '123456' })
+      .send({ username: 'member1', password: '123456' })
       .expect(200);
     expect(admin.body.account.role).toBe('ADMIN');
     expect(agent.body.account.role).toBe('AGENT');
     await request(application.app).post('/api/auth/login')
-      .send({ username: 'kefu1', password: 'wrong-password' })
+      .send({ username: 'member1', password: 'wrong-password' })
       .expect(401);
   });
 });

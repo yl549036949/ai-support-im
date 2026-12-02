@@ -3,7 +3,6 @@ import request from 'supertest';
 import { io as connect, type Socket } from 'socket.io-client';
 import { Store } from './db.js';
 import { seedTestData } from './test-support/fixtures.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 import type { Ticket } from './types.js';
 
@@ -20,7 +19,7 @@ function nextEvent<T>(socket: Socket, event: string): Promise<T> {
 
 async function fixture() {
   const store = new Store(':memory:'); seedTestData(store);
-  const application = createApplication({ store, im: new MockImGateway() });
+  const application = createApplication({ store });
   const sockets: Socket[] = [];
   cleanups.push(async () => {
     sockets.forEach(socket => socket.disconnect());
@@ -51,8 +50,8 @@ async function fixture() {
 describe('routed ticket realtime visibility', () => {
   it.each(['transfer', 'release'] as const)('broadcasts %s to the project and places the old ticket on the first page in all/waiting', async action => {
     const { app, store, project, robot, agents, authorization, socketFor } = await fixture();
-    const old = store.createTicket({ projectId: project.id, robotId: robot.id, title: '旧工单流转', content: '保留历史' }).ticket;
-    store.acceptTicket(old.id, agents[0]!.id, 'old-group');
+    const old = store.createTicket({ projectId: project.id, robotId: robot.id, targetAccountId: agents[0]!.id, title: '旧工单流转', content: '保留历史' }).ticket;
+    store.acceptTicket(old.id, agents[0]!.id);
     store.db.prepare('UPDATE tickets SET created_at = ?, last_message_at = ? WHERE id = ?')
       .run('2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', old.id);
     for (let index = 0; index < 15; index++) {
@@ -63,7 +62,8 @@ describe('routed ticket realtime visibility', () => {
     const events = Promise.all([nextEvent<Ticket>(source, 'ticket.updated'), nextEvent<Ticket>(target, 'ticket.updated')]);
     const routed = await request(app).post(`/api/tickets/${old.id}/${action}`).set('Authorization', authorization[0]!)
       .send(action === 'transfer' ? { agentId: agents[1]!.id } : {}).expect(200);
-    for (const event of await events) expect(event).toMatchObject({ id: old.id, status: 'WAITING', assigneeId: action === 'transfer' ? agents[1]!.id : null });
+    for (const event of await events) expect(event).toMatchObject({ id: old.id, status: 'WAITING', assigneeId: action === 'transfer' ? agents[1]!.id : null,
+      targetAccountId: action === 'transfer' ? agents[1]!.id : null, transferred: action === 'transfer' });
     expect(routed.body.ticket.lastMessageAt).toBe(routed.body.message.createdAt);
     for (const scope of ['all', 'waiting']) {
       const page = await request(app).get('/api/tickets').query({ scope, page: 1, pageSize: 10 })
@@ -85,7 +85,7 @@ describe('routed ticket realtime visibility', () => {
     const ids: string[] = [];
     for (const action of ['transfer', 'release']) {
       const ticket = store.createTicket({ projectId: project.id, robotId: robot.id, title: action, content: '断线期间流转' }).ticket;
-      store.acceptTicket(ticket.id, agents[0]!.id, `group-${action}`);
+      store.acceptTicket(ticket.id, agents[0]!.id);
       await request(app).post(`/api/tickets/${ticket.id}/${action}`).set('Authorization', authorization[0]!)
         .send(action === 'transfer' ? { agentId: agents[1]!.id } : {}).expect(200);
       ids.push(ticket.id);
@@ -112,8 +112,8 @@ describe('account profile realtime updates', () => {
     const outsideEvents: unknown[] = [];
     outsiderSocket.on('account.profile.updated', event => outsideEvents.push(event));
     const ticket = store.createTicket({ projectId: project.id, robotId: robot.id, title: '已有头像消息', content: 'AI 原始消息' }).ticket;
-    store.acceptTicket(ticket.id, agents[0]!.id, 'avatar-group');
-    store.addMessage({ ticketId: ticket.id, senderId: agents[0]!.id, senderType: 'AGENT', senderName: agents[0]!.displayName, content: '客服历史回复' });
+    store.acceptTicket(ticket.id, agents[0]!.id);
+    store.addMessage({ ticketId: ticket.id, senderId: agents[0]!.id, senderType: 'AGENT', senderName: agents[0]!.displayName, content: '成员历史回复' });
     const avatar = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cL1sAAAAASUVORK5CYII=';
     for (const { account, path, token } of [
       { account: agents[0]!, path: `/api/projects/${project.id}/accounts/${agents[0]!.id}`, token: `Bearer ${admin.token}` },
@@ -125,7 +125,7 @@ describe('account profile realtime updates', () => {
         const updated = await request(app).patch(path).set('Authorization', token).send({ avatarUrl }).expect(200);
         expect(updated.body.account.avatarUrl).toBe(avatarUrl);
         for (const event of await events) {
-          expect(event).toEqual({ id: account.id, projectId: project.id, displayName: account.displayName, avatarUrl, avatarColor: account.avatarColor });
+          expect(event).toEqual({ id: account.id, projectId: project.id, displayName: account.displayName, description: account.description, avatarUrl, avatarColor: account.avatarColor });
         }
         const list = await request(app).get(`/api/projects/${project.id}/accounts`).set('Authorization', `Bearer ${admin.token}`).expect(200);
         expect(list.body.accounts.find((item: { id: string }) => item.id === account.id).avatarUrl).toBe(avatarUrl);

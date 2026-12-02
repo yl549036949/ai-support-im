@@ -2,7 +2,7 @@ export type DocAuth = 'project' | 'ai';
 export type DocParameter = [name: string, location: string, type: string, description: string];
 export interface DocEndpoint {
   id: string;
-  group: 'accounts' | 'webhooks' | 'tickets';
+  group: 'accounts' | 'webhooks' | 'tickets' | 'files';
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
   title: string;
@@ -16,6 +16,8 @@ export interface DocEndpoint {
   notes?: string[];
   variants?: { label: string; body: object; response: object }[];
   variantLabel?: string;
+  requestExample?: string;
+  binaryResponse?: boolean;
 }
 
 export const docCredentials = {
@@ -24,14 +26,21 @@ export const docCredentials = {
 } as const;
 
 const at = '2026-12-02T02:00:00.000Z';
+const aiRole = { id: 'AI_ROLE_ID', name: '默认 AI 角色', roleType: 'AI', description: '' };
+const memberRole = { id: 'MEMBER_ROLE_ID', name: '业务审批员', roleType: 'MEMBER', description: '负责业务审批与异常核验' };
 const robot = {
+  roleType: 'AI', roleId: aiRole.id, roleInfo: aiRole, capabilities: { receiveChat: true, receiveApproval: true },
   id: 'ROBOT_ID', projectId: 'PROJECT_ID', username: 'operations-ai-001',
-  displayName: '运维 AI', role: 'ROBOT', status: 'ACTIVE', createdAt: at,
+  displayName: '运维 AI', description: '处理发布与环境配置问题', role: 'ROBOT', status: 'ACTIVE', createdAt: at,
 };
 const agent = {
-  id: 'AGENT_ID', projectId: 'PROJECT_ID', username: 'support-001',
-  displayName: '客服小陈', role: 'AGENT', status: 'ACTIVE', createdAt: at,
+  roleType: 'MEMBER', roleId: memberRole.id, roleInfo: memberRole, capabilities: { receiveChat: true, receiveApproval: true },
+  id: 'AGENT_ID', projectId: 'PROJECT_ID', username: 'member-chen',
+  displayName: '成员小陈', description: '负责人工复核与业务审批', role: 'AGENT', status: 'ACTIVE', createdAt: at,
 };
+const aiIdentity = { id: robot.id, username: robot.username, displayName: robot.displayName, description: robot.description, roleType: robot.roleType, roleId: robot.roleId, roleInfo: robot.roleInfo };
+const memberIdentity = { id: agent.id, username: agent.username, displayName: agent.displayName, description: agent.description, roleType: agent.roleType, roleId: agent.roleId, roleInfo: agent.roleInfo };
+const receiverIdentity = { ...aiIdentity, id: 'RECEIVER_AI_ID', username: 'inventory-ai', displayName: '库存 AI', description: '查询库存及补货建议' };
 const webhook = {
   id: 'WEBHOOK_ID', projectId: 'PROJECT_ID', name: '人工协助结果',
   url: 'https://your-system.example.com/webhooks/support', robotId: null,
@@ -40,76 +49,121 @@ const webhook = {
 };
 export const docWebhookEvents = [
   ['ticket.created', '工单创建', 'ticket、message'],
-  ['ticket.processing', '客服开始处理', 'ticket、agent（id、displayName）'],
-  ['ticket.message.agent', '客服消息（含审批结果消息）', 'ticket、message；审批完成时另含 decision'],
-  ['ticket.message.robot', 'AI 消息（含主动结束前的解决说明）', 'ticket、message'],
+  ['ticket.processing', '企业成员开始处理，或发给 AI 后自动开始', 'ticket、agent（处理账号 id、displayName，自动处理另含 role）'],
+  ['ticket.message.agent', '企业成员消息（含审批结果消息）', 'ticket、message；审批完成时另含 decision'],
+  ['ticket.message.robot', 'AI 消息、AI 审批结果或结束说明', 'ticket、message；AI 审批完成时另含 decision'],
   ['ticket.approval.completed', '审批完成', 'ticket、message、decision'],
   ['ticket.closed.manual', '主动结束或审批完成', 'ticket、reason；审批完成时为 ticket、message、decision'],
   ['ticket.closed.timeout', '待处理超时或处理中无消息超时', 'ticket、reason'],
-  ['ticket.transferred', '转交指定客服，回到待处理', 'ticket、message（SYSTEM）'],
-  ['ticket.released', '释放到项目公共待处理', 'ticket、message（SYSTEM）'],
+  ['ticket.transferred', '转给企业成员进入待处理，转给 AI 直接处理中', 'ticket、message（SYSTEM）；AI 转单另触发 ticket.processing'],
+  ['ticket.released', '释放到当前项目的公共工单池', 'ticket、message（SYSTEM）'],
 ] as const;
 const eventTypes = docWebhookEvents.map(([event]) => event);
 const ticket = {
+  initiator: aiIdentity, target: null, assignee: null, decisionActor: null,
+  initiatorId: 'ROBOT_ID', targetAccountId: null,
   id: 'TICKET_ID', projectId: 'PROJECT_ID', robotId: 'ROBOT_ID', title: '生产发布需要确认',
   type: 'CHAT', options: [] as string[], decision: null, status: 'WAITING', assigneeId: null,
   transferred: false, waitingExpiresAt: null, expiresAt: null, acceptedAt: null,
   closedAt: null, closeReason: null, lastMessageAt: at, createdAt: at,
 };
 const message = {
+  attachments: [],
+  sender: aiIdentity,
   id: 'MESSAGE_ID', ticketId: 'TICKET_ID', senderId: 'ROBOT_ID', senderType: 'ROBOT',
   senderName: '运维 AI', content: '测试已经通过，是否允许发布到生产环境？', createdAt: at,
 };
-const processingTicket = { ...ticket, status: 'PROCESSING', assigneeId: 'AGENT_ID', acceptedAt: at, expiresAt: '2026-12-02T02:20:00.000Z' };
+const processingTicket = { ...ticket, assignee: memberIdentity, status: 'PROCESSING', assigneeId: 'AGENT_ID', acceptedAt: at, expiresAt: '2026-12-02T02:20:00.000Z' };
 const approvalBody = {
   title: ticket.title, content: message.content, type: 'APPROVAL', options: ['允许发布', '暂不发布', '需要更多信息'],
 };
-const resolution = '已按客服建议完成配置并验证通过，问题已经解决。';
+const resolution = '已按企业成员建议完成配置并验证通过，问题已经解决。';
+const directAiTicket = { ...processingTicket, target: receiverIdentity, assignee: receiverIdentity, targetAccountId: 'RECEIVER_AI_ID', assigneeId: 'RECEIVER_AI_ID', waitingExpiresAt: null };
 
+export const docFile = { id: 'FILE_ID', name: '核对结果.xlsx', size: 24576, extension: 'xlsx',
+  mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', sha256: '0123456789abcdef'.repeat(4), downloadPath: '/api/ai/files/FILE_ID/download' };
 export const integrationEndpoints: DocEndpoint[] = [
+  {
+    id: 'file-policy', group: 'files', method: 'GET', path: '/api/ai/files/policy', title: '查询文件规则', auth: 'ai',
+    description: '查询当前单文件大小、每条附件数量和允许格式。默认单文件 50 MB、每条 5 个，以实际返回为准。',
+    response: { policy: { maxFileSizeMb: 50, maxFilesPerMessage: 5, allowedExtensions: ['md', 'markdown', 'txt', 'log', 'csv', 'tsv', 'xlsx', 'xls', 'docx', 'doc', 'pptx', 'ppt', 'pdf', 'rtf', 'odt', 'ods', 'odp', 'wps', 'et', 'dps', 'png', 'jpg', 'jpeg', 'webp'], formats: [{ extension: 'xlsx', label: 'Excel', mimeType: docFile.mimeType }] } },
+    result: '200 · 返回 policy；formats 示例仅展示一项，实际返回完整格式目录。',
+  },
+  {
+    id: 'upload-file', group: 'files', method: 'POST', path: '/api/ai/projects/:projectId/files', title: '上传工作文件', auth: 'ai',
+    description: '每次以 multipart/form-data 上传一个原文件，返回 file.id，随后在工单或消息的 attachmentIds 中引用。上传完成不代表已发送。',
+    parameters: [['file', 'Form', 'binary · 必填', '单个文件，不使用 JSON 或 Base64'], ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '同项目、同账号的相同键返回第一次上传结果；重试应使用相同文件和键']],
+    requestExample: "curl -X POST 'PLATFORM_URL/api/ai/projects/PROJECT_ID/files' \\\n  -H 'x-api-key: YOUR_AI_API_KEY' \\\n  -H 'Idempotency-Key: YOUR_UNIQUE_UPLOAD_KEY' \\\n  -F 'file=@./核对结果.xlsx'",
+    response: { file: docFile, replayed: false }, result: '201 · 返回 file 和 replayed:false；幂等重试返回 200、replayed:true。',
+    notes: ['上传仅需当前项目的 AI API Key 和 file.send 权限，无需提供工单 ID。取得 file.id 后，在创建工单、追加消息或提交审批结论时填入 attachmentIds，实际发送时校验对应工单权限。', '每次上传 1 个文件，每条消息默认最多 5 个附件。当前每账号的暂存文件数量及并发上传数没有独立上限，受全平台总存储额度和可用磁盘空间约束。', '未发送文件从开始上传起 24 小时过期，过期后不能发送或下载，后台每分钟清理。已发送附件随工单历史保留。同一个 file.id 只能绑定一条消息。', 'Content-Type 和 boundary 由客户端根据表单自动生成；发送时仍需校验项目、账号、有效期及当前文件规则。', '平台传输原件，不代替接入方解析 Markdown、Excel、PDF 或执行文件内容。'],
+  },
+  {
+    id: 'download-file', group: 'files', method: 'GET', path: '/api/ai/files/:fileId/download', title: '下载文件', auth: 'ai',
+    description: '获取文件原始二进制，需下载文件权限及当前工单读取权限。downloadPath 是平台内相对路径，调用时仍须携带 AI API Key。',
+    response: null, binaryResponse: true, result: '200 · 文件流；Content-Disposition: attachment 保留原文件名，响应不是 JSON。',
+    notes: ['转单、角色调整和停用后的下载按当前权限重新校验。已结束工单的附件随历史保留；项目接入密钥不具备文件下载身份。'],
+  },
+  {
+    id: 'discard-file', group: 'files', method: 'DELETE', path: '/api/ai/files/:fileId', title: '移除未发送文件', auth: 'ai',
+    description: '移除当前账号自己上传、尚未绑定消息的暂存文件。已发送附件不能通过此接口删除。',
+    response: null, responseStatus: 204, result: '204 · 成功，无响应体；已发送文件返回 409 FILE_ALREADY_SENT。',
+  },
+  {
+    id: 'list-roles', group: 'accounts', method: 'GET', path: '/api/open/projects/:projectId/roles',
+    title: '查询可选角色', auth: 'project', description: '查询平台统一维护的企业成员 / AI 业务角色，供本项目创建和修改账号时选择。不包含管理员身份，无分页。',
+    parameters: [['roleType', 'Query', 'MEMBER / AI · 可选', '企业成员 / AI，省略返回两类'], ['keyword', 'Query', 'string · 可选 · 0–200', '按角色名称、角色说明搜索']],
+    response: { roles: [{ ...memberRole, permissions: ['ticket.read', 'approval.accept', 'approval.decide'], isDefault: false, createdAt: at }, { ...aiRole, permissions: ['ai.read', 'chat.receive', 'approval.receive'], isDefault: true, createdAt: at }], permissionCatalog: [{ key: 'approval.decide', label: '提交审批结论', roleType: 'MEMBER' }, { key: 'ai.decide', label: '提交接收的审批结论', roleType: 'AI' }] },
+    result: '200 · roles：可选角色列表；permissionCatalog：完整权限标识、中文说明及类型。id 用作账号 roleId，未填写的说明为空字符串。',
+    notes: ['角色可跨项目复用，不能因此跨项目访问账号或工单。isDefault 表示同类型创建账号时省略 roleId 的默认角色。permissions 为该角色当前实际权限标识，响应示例仅节选。角色说明是非必填，不是账号说明。'],
+  },
   {
     id: 'create-account', group: 'accounts', method: 'POST', path: '/api/open/projects/:projectId/accounts',
     title: '创建账号', auth: 'project',
-    description: '使用项目接入密钥创建项目内的 AI 或客服账号，通过 role 指定角色。创建 AI 返回 API Key，创建客服需设置登录密码。账号和推送配置分别创建。',
+    description: '使用项目接入密钥创建项目内账号。roleType 指定固定类型，roleId 指定具体业务角色；一个账号绑定一个角色。创建 AI 返回 API Key，创建企业成员需密码。',
     parameters: [
       ['username', 'Body', 'string · 必填 · 3–40', '全局唯一；仅字母、数字、点、下划线和短横线，创建后不可修改'],
       ['displayName', 'Body', 'string · 必填 · 1–40', '昵称 / 展示名称'],
-      ['role', 'Body', 'ROBOT / AGENT · 必填', 'ROBOT 为 AI 账号，AGENT 为客服账号；创建后不可修改'],
-      ['password', 'Body', 'string · 客服必填 · 6–100', '客服登录密码；创建 AI 时不可传入'],
+      ['roleType', 'Body', 'MEMBER / AI · 推荐', '固定账号类型；与旧 role 至少传一个，两者都传时必须一致'],
+      ['roleId', 'Body', 'UUID · 可选', '角色列表返回的 id；必须匹配角色类型，省略使用该类型当前默认角色'],
+      ['role', 'Body', 'ROBOT / AGENT · 兼容', '旧字段仅表示 AI / 企业成员类型，不是具体角色；roleType=AI 对应 ROBOT，MEMBER 对应 AGENT'],
+      ['description', 'Body', 'string · 可选 · 0–1000', '账号说明：职责、擅长事项或适用场景；省略为空'],
+      ['password', 'Body', 'string · 企业成员必填 · 6–100', '企业成员登录密码；创建 AI 时不可传入'],
       ['avatarUrl', 'Body', 'string / null · 可选', 'PNG、JPEG 或 WebP 的 data URL，图片不超过 200 KiB；省略或 null 使用默认头像'],
     ],
     response: { account: robot, apiKey: 'ai_EXAMPLE_KEY' },
-    result: '201 · account：账号对象。只有 role=ROBOT 时返回 apiKey，客服账号不返回 API Key 或密码。',
-    variantLabel: '账号角色',
+    result: '201 · account：账号对象。只有 role=ROBOT 时返回 apiKey，企业成员账号不返回 API Key 或密码。',
+    variantLabel: '角色类型',
     variants: [
-      { label: 'AI 账号', body: { username: robot.username, displayName: robot.displayName, role: 'ROBOT' }, response: { account: robot, apiKey: 'ai_EXAMPLE_KEY' } },
-      { label: '客服账号', body: { username: agent.username, displayName: agent.displayName, role: 'AGENT', password: 'YOUR_AGENT_PASSWORD' }, response: { account: agent } },
+      { label: 'AI 账号', body: { username: robot.username, displayName: robot.displayName, roleType: 'AI', roleId: 'AI_ROLE_ID' }, response: { account: robot, apiKey: 'ai_EXAMPLE_KEY' } },
+      { label: '企业成员账号', body: { username: agent.username, displayName: agent.displayName, roleType: 'MEMBER', roleId: 'MEMBER_ROLE_ID', password: 'YOUR_AGENT_PASSWORD' }, response: { account: agent } },
     ],
-    notes: ['查询和修改接口不会返回密码或 AI API Key；管理员可在“账号管理”查看或重置 AI API Key。客服可使用新建账号的 username、password 从平台统一登录页进入工作台。', '如响应包含 warning，表示账号已创建，但资料同步暂未完成。'],
+    notes: ['查询和修改接口不会返回密码或 AI API Key；管理员可在“账号管理”查看或重置 AI API Key。企业成员可使用新建账号的 username、password 从平台统一登录页进入协同工作台。'],
   },
   {
     id: 'list-accounts', group: 'accounts', method: 'GET', path: '/api/open/projects/:projectId/accounts',
-    title: '查询账号列表', auth: 'project', description: '默认返回项目内未删除的 AI 与客服账号，包含正常和停用账号。可按 role 筛选；无请求体，无分页参数。',
-    parameters: [['role', 'Query', 'ROBOT / AGENT · 可选', '例如 ?role=AGENT 仅查询客服；省略返回两类账号']],
+    title: '查询账号列表', auth: 'project', description: '返回本项目未删除账号，含正常和停用账号及当前角色资料。无请求体，无分页参数。',
+    parameters: [['roleType', 'Query', 'MEMBER / AI · 可选', '按固定账号类型筛选'], ['roleId', 'Query', 'UUID · 可选', '按具体业务角色筛选'], ['keyword', 'Query', 'string · 可选 · 0–200', '账号、昵称、账号说明、角色名称或说明'], ['role', 'Query', 'ROBOT / AGENT · 兼容', '原类型筛选字段']],
     response: { accounts: [robot, agent] }, result: '200 · accounts：账号数组；没有账号时为 []，不包含管理员。',
   },
   {
     id: 'get-account', group: 'accounts', method: 'GET', path: '/api/open/projects/:projectId/accounts/:accountId',
-    title: '查询单个账号', auth: 'project', description: '通过账号 ID 查询本项目的 AI 或客服账号。无请求体。',
-    response: { account: robot }, result: '200 · account：账号对象，role 表明是 AI 或客服。',
+    title: '查询单个账号', auth: 'project', description: '通过账号 ID 查询本项目的 AI 或企业成员账号。无请求体。',
+    response: { account: robot }, result: '200 · account：当前账号身份、类型、角色与说明；权限角色名称不可作为账号身份标识。',
   },
   {
     id: 'update-account', group: 'accounts', method: 'PATCH', path: '/api/open/projects/:projectId/accounts/:accountId',
-    title: '修改账号', auth: 'project', description: '修改项目内 AI 或客服的资料，至少提交一个字段。username、role、projectId 均不可修改。',
+    title: '修改账号', auth: 'project', description: '修改账号资料或绑定同类型角色，至少一个字段。username、roleType、旧 role 和 projectId 固定不可改；roleId 可以更换。',
     parameters: [
+      ['roleId', 'Body', 'UUID · 可选', '切换到同类型角色，权限立即更新；不能绑定管理员或其他类型角色'],
       ['displayName', 'Body', 'string · 可选 · 1–40', '昵称 / 展示名称'],
+      ['description', 'Body', 'string · 可选 · 0–1000', '账号说明；省略保留，空字符串清除'],
       ['status', 'Body', 'ACTIVE / DISABLED · 可选', '正常 / 停用；停用后账号无法登录，AI API Key 无法调用工单接口'],
-      ['password', 'Body', 'string · 可选 · 6–100', '仅客服账号支持重设密码；AI 不可传入'],
+      ['password', 'Body', 'string · 可选 · 6–100', '仅企业成员账号支持重设密码；AI 不可传入'],
       ['avatarUrl', 'Body', 'string / null · 可选', '图片限制同创建；省略保留原头像，null 移除头像'],
     ],
     body: { displayName: '运维 AI 新昵称', status: 'ACTIVE' },
     response: { account: { ...robot, displayName: '运维 AI 新昵称' } }, result: '200 · account：修改后的账号对象，不返回密码或 AI API Key。',
-    notes: ['修改客服密码或停用账号会撤销已有登录会话并断开该账号的实时连接。重设密码不会解除该账号已绑定的谷歌验证码。'],
+    notes: ['修改企业成员密码或停用账号会撤销已有登录会话并断开该账号的实时连接。重设密码不会解除该账号已绑定的谷歌验证码。'],
   },
   {
     id: 'create-webhook', group: 'webhooks', method: 'POST', path: '/api/open/projects/:projectId/webhooks',
@@ -165,41 +219,74 @@ export const integrationEndpoints: DocEndpoint[] = [
     notes: ['已发出的推送请求不会被撤回。配置不存在、已删除或不属于该项目时返回 404 WEBHOOK_NOT_FOUND。'],
   },
   {
+    id: 'discover-accounts', group: 'tickets', method: 'GET', path: '/api/ai/projects/:projectId/accounts',
+    title: '搜索可协作账号', auth: 'ai', description: '按当前 AI 角色允许的目录范围搜索同项目正常且可接收工单的账号，排除自己、管理员及不可用账号，不返回密钥、密码或对方全部权限。无分页，无请求体。',
+    parameters: [['keyword', 'Query', 'string · 可选 · 0–200', '账号、昵称、账号说明、角色名称或角色说明'], ['roleType', 'Query', 'MEMBER / AI · 可选', '筛选被授权查询的类型'], ['roleId', 'Query', 'UUID · 可选', '筛选具体业务角色'], ['role', 'Query', 'ROBOT / AGENT · 兼容', '旧类型筛选，权限检查相同']],
+    response: { accounts: [{ ...robot, id: 'RECEIVER_AI_ID', username: 'inventory-ai', displayName: '库存 AI', description: '查询库存及补货建议', avatarUrl: null, avatarColor: '#175CD3' }] },
+    result: '200 · accounts：可协作账号数组。选中的 id 填入创建工单的 targetAccountId。',
+  },
+  {
+    id: 'list-ai-tickets', group: 'tickets', method: 'GET', path: '/api/ai/tickets',
+    title: '查询发起和收到的工单', auth: 'ai', description: '查询当前 AI 发起或被指定接收的工单，不能查询其他账号的工单。接收 AI 可用此接口查收人或其他 AI 发来的工单，也可订阅推送。',
+    parameters: [['direction', 'Query', 'incoming / outgoing · 可选', 'incoming 为收到的，outgoing 为发起的；省略查询两者'],
+      ['status', 'Query', 'string · 可选', 'WAITING / PROCESSING / CLOSED_MANUAL / CLOSED_TIMEOUT / CLOSED（两种已结束）'],
+      ['keyword', 'Query', 'string · 可选 · 0–200', '搜索标题、工单号、项目、参与者昵称或最新消息'],
+      ['page / pageSize', 'Query', 'integer · 可选', '页码默认 1；每页 1–50，默认 10']],
+    response: { tickets: [{ ...directAiTicket, initiatorName: '运维 AI', initiatorRole: 'ROBOT', targetName: '库存 AI', targetRole: 'ROBOT', robotName: '运维 AI', projectName: '项目名称' }], pagination: { page: 1, pageSize: 10, total: 1, totalPages: 1 } },
+    result: '200 · tickets：工单数组；pagination：page、pageSize、total、totalPages。超出末页自动回退，空结果为第 1 页。',
+  },
+  {
     id: 'create-ticket', group: 'tickets', method: 'POST', path: '/api/ai/projects/:projectId/tickets',
-    title: '创建工单', auth: 'ai', description: '使用该项目中某个 AI 的 API Key 创建工单。项目接入密钥不能代替 AI API Key。新工单进入待处理，客服开始处理后进入会话。',
+    title: '创建工单', auth: 'ai', description: 'AI 可向本项目指定企业成员或其他 AI 发起 CHAT / APPROVAL。指定 AI 后直接 PROCESSING；指定企业成员进入其专属 WAITING；未指定接收账号时进入当前项目的公共工单池（WAITING），项目内有权限的任一企业成员均可开始处理。',
     parameters: [
       ['title', 'Body', 'string · 必填 · 1–120', '工单标题 / 问题摘要'],
-      ['content', 'Body', 'string · 必填 · 1–10000', '第一条消息正文：需要客服了解的问题详情和相关信息'],
+      ['content', 'Body', 'string · 必填 · 1–10000', '第一条消息正文：需要企业成员了解的问题详情和相关信息'],
       ['type', 'Body', 'CHAT / APPROVAL · 可选', '默认 CHAT 对话工单；APPROVAL 为审批工单'],
+      ['targetAccountId', 'Body', 'UUID · 可选', '账号搜索返回的 id；同项目正常企业成员或其他 AI，不能指定自己、管理员或不可用账号'],
       ['options', 'Body', 'string[] · 审批必填', '2–10 个不重复业务选项，每项 1–200 字；系统在末尾补充唯一的“其他”。CHAT 不接受此字段'],
+      ['attachmentIds', 'Body', 'UUID[] · 可选', '已上传的文件 ID；默认最多 5 个，以文件规则为准。content 仍必填'],
+      ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '24 小时内相同键与相同请求返回首次创建结果，避免重试重复建单'],
     ],
     response: { ticket, message }, result: '201 · ticket：新建工单；message：content 对应的首条 AI 消息。',
     variants: [
       { label: '对话工单', body: { title: ticket.title, content: message.content }, response: { ticket, message } },
       { label: '审批工单', body: approvalBody, response: { ticket: { ...ticket, type: 'APPROVAL', options: [...approvalBody.options, '其他'] }, message } },
+      { label: '指定 AI 对话', body: { title: ticket.title, content: message.content, targetAccountId: 'RECEIVER_AI_ID' }, response: { ticket: directAiTicket, message } },
+      { label: '指定 AI 审批', body: { ...approvalBody, targetAccountId: 'RECEIVER_AI_ID' }, response: { ticket: { ...directAiTicket, type: 'APPROVAL', options: [...approvalBody.options, '其他'] }, message } },
     ],
     notes: [
-      '项目可配置每个 AI 未结束工单数量上限，WAITING 与 PROCESSING 都占额度，已结束工单不占额度；达到上限返回 409 AI_TICKET_LIMIT。',
-      '审批由客服选择一项；仅选择“其他”时可输入内容且必填，普通选项的 input 为空字符串。提交后自动结束并生成 ticket.decision。decision 为 null 时没有审批结论，不能视为批准。',
+      'AI 发起工单需具备对应形态及目标范围的权限；指定接收账号必须开启接收 / 开始处理该形态工单的权限。目录 capabilities 反映可接收类型，最终以请求时服务端校验为准。',
+      '每 AI 数量上限仅统计其发起的 WAITING / PROCESSING 工单，收到的工单不占发起额度；达到上限返回 409 AI_TICKET_LIMIT。',
+      '审批由处理企业成员或指定接收 AI 选择一项；仅“其他”可输入且必填，普通选项 input 为空。提交后结束并生成 ticket.decision；decision 为 null 时没有结论，不能视为批准。',
     ],
   },
   {
     id: 'get-messages', group: 'tickets', method: 'GET', path: '/api/ai/tickets/:ticketId/messages',
-    title: '查询工单与消息', auth: 'ai', description: '查询当前 AI 自己创建的工单及完整消息列表，含 AI、客服和系统消息。无请求体，无分页或增量参数，已结束后仍可查询。',
-    response: { ticket: processingTicket, messages: [message, { ...message, id: 'REPLY_MESSAGE_ID', senderId: 'AGENT_ID', senderType: 'AGENT', senderName: '客服小陈', content: '允许发布，请先备份数据库。' }] },
+    title: '查询工单与消息', auth: 'ai', description: '查询当前 AI 发起或被指定接收的工单及完整消息。无请求体，无分页或增量参数，结束后仍可查询。',
+    response: { ticket: processingTicket, messages: [message, { ...message, id: 'REPLY_MESSAGE_ID', sender: memberIdentity, senderId: 'AGENT_ID', senderType: 'AGENT', senderName: '成员小陈', content: '允许发布，请先备份数据库。' }] },
     result: '200 · ticket：当前工单状态及审批结论；messages：按时间排列的完整消息数组。',
     notes: ['可通过 Webhook 接收变化，也可重复查询并按 message.id 去重。审批结果读取 ticket.decision；结束状态本身不代表审批通过。'],
   },
   {
     id: 'append-message', group: 'tickets', method: 'POST', path: '/api/ai/tickets/:ticketId/messages',
-    title: '追加 AI 消息', auth: 'ai', description: '仅 PROCESSING 状态可追加，适用于对话工单和审批工单。待处理（含转单 / 释放后）或已结束时返回 409 TICKET_CLOSED。',
-    parameters: [['content', 'Body', 'string · 必填 · 1–10000', '追加的消息正文']], body: { content: '补充信息：数据库备份已完成。' },
-    response: { message: { ...message, id: 'APPENDED_MESSAGE_ID', content: '补充信息：数据库备份已完成。' }, ticket: processingTicket },
+    title: '追加 AI 消息', auth: 'ai', description: '仅 PROCESSING 可追加。对话中发起 AI 与接收 AI 均可回复；审批中仅发起 AI 可补充消息，接收 AI 须通过审批接口提交结论。待处理或结束时返回 409 TICKET_CLOSED。',
+    parameters: [['content', 'Body', 'string · 可选 · 0–10000', '消息正文；正文与 attachmentIds 至少有一项非空'], ['attachmentIds', 'Body', 'UUID[] · 可选', '已上传的文件 ID，允许仅发送文件；需发送文件权限'], ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '24 小时内同键、同内容返回首次发送结果；不同内容返回 409']], body: { content: '补充信息：数据库备份已完成。', attachmentIds: ['FILE_ID'] },
+    response: { message: { ...message, id: 'APPENDED_MESSAGE_ID', content: '补充信息：数据库备份已完成。', attachments: [docFile] }, ticket: processingTicket },
     result: '201 · message：新消息；ticket：刷新无消息超时时间后的工单。',
   },
   {
+    id: 'ai-decision', group: 'tickets', method: 'POST', path: '/api/ai/tickets/:ticketId/decision',
+    title: '接收 AI 提交审批结论', auth: 'ai', description: '仅指定接收 AI 可对正在处理的 APPROVAL 工单提交结论。发起 AI 不可替接收方审批。',
+    parameters: [['option', 'Body', 'string · 必填', '必须为 ticket.options 中的一项'], ['input', 'Body', 'string · 条件必填 · 1–2000', '仅 option=其他 时必填；普通选项省略或空字符串'], ['attachmentIds', 'Body', 'UUID[] · 可选', '审批结论的附件，先上传再引用；不能代替选项或“其他”的必填说明'], ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '24 小时内同键、同内容返回首次审批结果，避免重复提交']],
+    body: { option: '其他', input: '请先完成库存核对再执行' }, responseStatus: 200,
+    response: { ticket: { ...directAiTicket, type: 'APPROVAL', status: 'CLOSED_MANUAL', decisionActor: receiverIdentity, decision: { option: '其他', input: '请先完成库存核对再执行', agentId: 'RECEIVER_AI_ID', decidedAt: at } },
+      message: { ...message, sender: receiverIdentity, senderId: 'RECEIVER_AI_ID', senderName: '库存 AI', senderType: 'ROBOT', content: '审批结果：其他；请先完成库存核对再执行' } },
+    result: '200 · ticket：已结束并含 decision 的工单；message：AI 审批结果消息。',
+    notes: ['decision.agentId 是历史字段名，表示实际提交结论的账号 ID，可为企业成员、管理员或接收 AI。AI 提交触发 ticket.message.robot、ticket.approval.completed、ticket.closed.manual。'],
+  },
+  {
     id: 'close-ticket', group: 'tickets', method: 'POST', path: '/api/ai/tickets/:ticketId/close',
-    title: 'AI 主动结束工单', auth: 'ai', description: '当前 AI 可结束自己创建的待处理或处理中工单，对话与审批工单均适用。必填的解决说明会先作为最后一条 AI 消息保存。',
+    title: 'AI 主动结束工单', auth: 'ai', description: '发起 AI 或指定接收 AI 可结束参与的未结束工单，对话与审批均适用。必填说明先作为最后一条 AI 消息保存。',
     parameters: [['message', 'Body', 'string · 必填 · 1–500', '结束原因或解决说明']], body: { message: resolution },
     response: { ticket: { ...processingTicket, status: 'CLOSED_MANUAL', closedAt: at, closeReason: `AI 主动结束：${resolution}` }, message: { ...message, id: 'CLOSE_MESSAGE_ID', content: resolution }, alreadyClosed: false },
     result: '200 · 首次结束返回 ticket、message、alreadyClosed:false；已结束时返回 ticket、alreadyClosed:true，不返回 message、不重复追加消息。',
@@ -208,14 +295,15 @@ export const integrationEndpoints: DocEndpoint[] = [
 ];
 
 export function docRequest(endpoint: DocEndpoint, body = endpoint.body): string {
+  if (endpoint.requestExample) return endpoint.requestExample;
   const credential = docCredentials[endpoint.auth];
-  const path = endpoint.path.replace(':projectId', 'PROJECT_ID').replace(':robotId', 'ROBOT_ID')
-    .replace(':webhookId', 'WEBHOOK_ID').replace(':ticketId', 'TICKET_ID').replace(':accountId', 'ACCOUNT_ID');
+  const path = endpoint.path.replace(':projectId', 'PROJECT_ID')
+    .replace(':webhookId', 'WEBHOOK_ID').replace(':ticketId', 'TICKET_ID').replace(':accountId', 'ACCOUNT_ID').replace(':fileId', 'FILE_ID');
   return `${endpoint.method} ${path}\n${credential.header}: ${credential.placeholder}${body ? `\nContent-Type: application/json\n\n${JSON.stringify(body, null, 2)}` : ''}`;
 }
 
 export const docApprovalResult = {
-  ticket: { ...processingTicket, type: 'APPROVAL', options: [...approvalBody.options, '其他'], status: 'CLOSED_MANUAL', closedAt: at, closeReason: '审批已完成',
+  ticket: { ...processingTicket, decisionActor: memberIdentity, type: 'APPROVAL', options: [...approvalBody.options, '其他'], status: 'CLOSED_MANUAL', closedAt: at, closeReason: '审批已完成',
     decision: { option: '允许发布', input: '', agentId: 'AGENT_ID', decidedAt: at } },
 };
 
@@ -223,11 +311,23 @@ export const docWebhookEnvelope = {
   eventId: 'EVENT_ID', eventType: 'ticket.approval.completed', occurredAt: at,
   projectId: 'PROJECT_ID', ticketId: 'TICKET_ID', sequence: 4,
   data: { ticket: docApprovalResult.ticket,
-    message: { ...message, id: 'DECISION_MESSAGE_ID', senderId: 'AGENT_ID', senderType: 'AGENT', senderName: '客服小陈', content: '审批结果：允许发布' },
+    message: { ...message, id: 'DECISION_MESSAGE_ID', sender: memberIdentity, senderId: 'AGENT_ID', senderType: 'AGENT', senderName: '成员小陈', content: '审批结果：允许发布', attachments: [docFile] },
     decision: docApprovalResult.ticket.decision },
 };
 
 export const docErrors = [
+  ['400', 'FILE_TYPE_NOT_ALLOWED / INVALID_FILE_CONTENT / EMPTY_FILE', '不支持该格式、内容与格式不一致或文件为空'],
+  ['413', 'FILE_TOO_LARGE', '超过当前单文件大小限制'],
+  ['507', 'FILE_QUOTA_EXCEEDED / FILE_DISK_FULL', '存储额度或磁盘可用空间不足'],
+  ['404', 'FILE_NOT_FOUND / FILE_UNAVAILABLE', '文件不存在、不可见或原文件不可用'],
+  ['410', 'FILE_EXPIRED', '未发送附件已过期，需重新上传'],
+  ['409', 'FILE_NOT_READY / FILE_ALREADY_SENT / UPLOAD_IN_PROGRESS', '文件尚未完成、已发送或重复上传仍在处理中'],
+  ['400', 'INVALID_ATTACHMENTS / FILE_POLICY_CHANGED', '附件过多、重复或不符合最新文件规则'],
+  ['409', 'IDEMPOTENCY_CONFLICT', '同一消息 / 工单幂等键提交了不同内容'],
+  ['403', 'PERMISSION_DENIED', '当前角色未开启对应操作 / 查询权限'],
+  ['409', 'TARGET_PERMISSION_DENIED', '目标账号未开启接收该形态工单的权限'],
+  ['400', 'ROLE_TYPE_MISMATCH', '账号类型与所选角色不匹配，或新旧类型字段冲突'],
+  ['404', 'ROLE_NOT_FOUND', '指定业务角色不存在或已被删除'],
   ['400', 'VALIDATION_ERROR', '字段缺失、类型、长度或枚举不符合要求；响应另含 issues'],
   ['400', 'INVALID_WEBHOOK_URL', '推送地址格式、协议或目标不符合当前部署要求'],
   ['400', 'INVALID_WEBHOOK_ROBOT', 'robotId 不是该项目的 AI 账号 ID'],
@@ -239,10 +339,14 @@ export const docErrors = [
   ['403', 'REQUEST_FAILED', '创建工单时 AI API Key 不属于指定项目；详见 message'],
   ['404', 'ACCOUNT_NOT_FOUND / WEBHOOK_NOT_FOUND', '指定账号或推送配置不存在，或不属于该项目'],
   ['404', 'TICKET_NOT_FOUND', '工单不存在'],
-  ['409', 'ACCOUNT_USERNAME_EXISTS', '创建账号使用的 username 已存在，AI 和客服账号共用唯一性限制'],
+  ['409', 'ACCOUNT_USERNAME_EXISTS', '创建账号使用的 username 已存在，AI 和企业成员账号共用唯一性限制'],
   ['409', 'AI_TICKET_LIMIT', '当前 AI 未结束工单数达到项目上限'],
   ['409', 'TICKET_CLOSED', '当前工单不是 PROCESSING，不能追加普通消息'],
   ['409', 'TICKET_CLOSE_CONFLICT', '当前工单无法结束，可重新查询状态'],
   ['409', 'PROJECT_DISABLED', '创建工单时项目不存在或已停用'],
+  ['409', 'INVALID_TARGET_ACCOUNT', '目标不是同项目其他正常 AI / 企业成员账号'],
+  ['409', 'HUMAN_TICKET_CHAT_ONLY', '人工仅可向指定 AI 发起 CHAT'],
+  ['409', 'APPROVAL_DECISION_REQUIRED', '审批接收方需使用审批接口，不能以普通消息代替审批'],
+  ['409', 'DECISION_CONFLICT / INVALID_DECISION', '工单不能审批，或选项 / 其他内容不符合规则'],
   ['500', 'INTERNAL_ERROR', '服务器内部错误'],
 ] as const;

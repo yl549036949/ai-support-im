@@ -2,13 +2,12 @@ import { describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
 import { seedTestData } from './test-support/fixtures.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 
 async function fixture() {
   const store = new Store(':memory:');
   seedTestData(store);
-  const application = createApplication({ store, im: new MockImGateway() });
+  const application = createApplication({ store });
   const project = store.listProjects()[0]!;
   const login = await request(application.app).post('/api/auth/login').send({ username: 'admin', password: 'admin123' });
   const authorization = `Bearer ${String(login.body.token)}`;
@@ -40,11 +39,11 @@ describe('project open API', () => {
       .post(`/api/open/projects/${project.id}/webhooks`)
       .set('x-project-key', projectKey)
       .send({
-        name: '客服回复推送', url: 'http://127.0.0.1:9201/callback', robotId,
+        name: '成员回复推送', url: 'http://127.0.0.1:9201/callback', robotId,
         eventTypes: ['ticket.message.agent'], timeoutSeconds: 5, maxRetries: 5,
       });
     expect(webhookCreated.status).toBe(201);
-    expect(webhookCreated.body.webhook).toMatchObject({ projectId: project.id, robotId, name: '客服回复推送' });
+    expect(webhookCreated.body.webhook).toMatchObject({ projectId: project.id, robotId, name: '成员回复推送' });
     expect(webhookCreated.body.signingSecret).toMatch(/^whsec_/);
     expect(webhookCreated.body.apiKey).toBeUndefined();
 

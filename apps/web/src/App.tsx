@@ -2,9 +2,17 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 import { io, type Socket } from 'socket.io-client';
 import { api, ApiError, auth, login } from './api';
 import { AccountSettings, Avatar, AvatarInput } from './AccountSettings';
-import { updateMessageProfiles, updateTicketProfile } from './profiles';
+import { AttachmentPicker, FileSettings, MessageAttachments, canSendFiles, useAttachments, useRequestKey } from './Attachments';
+import { mergeTicketDetails, updateMessageProfiles, updateTicketProfile } from './profiles';
 import { IntegrationGuide } from './IntegrationGuide';
-import type { Account, AccountProfile, Message, Project, ProjectAccessKey, ProjectWebhook, Ticket, TicketPage, WebhookDelivery, WebhookEventType } from './types';
+import { TicketEfficiencyChart } from './TicketEfficiencyChart';
+import { EFFICIENCY_LOOKBACK_DAYS } from './ticket-efficiency';
+import { NewCollaborationTicket } from './NewCollaborationTicket';
+import { AccountPicker } from './AccountPicker';
+import { RoleSettings, RoleField } from './RoleSettings';
+import { hasPermission } from './permissions';
+import { Button, Icon, SelectField, type IconName } from './ui';
+import type { Account, AccountProfile, DirectoryAccount, PermissionRole, PermissionDefinition, Message, Project, ProjectAccessKey, ProjectWebhook, Ticket, TicketPage, WebhookDelivery, WebhookEventType } from './types';
 
 const statusText: Record<Ticket['status'], string> = {
   WAITING: '待处理',
@@ -12,104 +20,6 @@ const statusText: Record<Ticket['status'], string> = {
   CLOSED_MANUAL: '已主动结束',
   CLOSED_TIMEOUT: '已超时结束',
 };
-
-type IconName =
-  | 'overview'
-  | 'projects'
-  | 'accounts'
-  | 'tickets'
-  | 'webhook'
-  | 'docs'
-  | 'logout'
-  | 'refresh'
-  | 'search'
-  | 'copy'
-  | 'check'
-  | 'clock'
-  | 'user'
-  | 'lock'
-  | 'waiting'
-  | 'processing'
-  | 'plus'
-  | 'arrowLeft'
-  | 'arrowRight'
-  | 'send'
-  | 'eye'
-  | 'key'
-  | 'close'
-  | 'menu'
-  | 'info'
-  | 'chevronDown';
-
-function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }) {
-  const common = {
-    width: size,
-    height: size,
-    viewBox: '0 0 24 24',
-    fill: 'none',
-    stroke: 'currentColor',
-    strokeWidth: 1.8,
-    strokeLinecap: 'round' as const,
-    strokeLinejoin: 'round' as const,
-    className,
-    'aria-hidden': true as const,
-  };
-
-  switch (name) {
-    case 'info':
-      return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="M12 11v6M12 7h.01" /></svg>;
-    case 'overview':
-      return <svg {...common}><path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V20h14V9.5" /><path d="M9.5 20v-6h5v6" /></svg>;
-    case 'projects':
-      return <svg {...common}><path d="M12 2 2 7l10 5 10-5-10-5Z" /><path d="m2 12 10 5 10-5" /><path d="m2 17 10 5 10-5" /></svg>;
-    case 'accounts':
-      return <svg {...common}><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>;
-    case 'tickets':
-      return <svg {...common}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>;
-    case 'webhook':
-      return <svg {...common}><circle cx="6" cy="12" r="3" /><circle cx="18" cy="6" r="3" /><circle cx="18" cy="18" r="3" /><path d="m8.7 10.7 6.6-3.4M8.7 13.3l6.6 3.4" /></svg>;
-    case 'docs':
-      return <svg {...common}><polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" /></svg>;
-    case 'logout':
-      return <svg {...common}><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" /></svg>;
-    case 'refresh':
-      return <svg {...common}><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>;
-    case 'search':
-      return <svg {...common}><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>;
-    case 'copy':
-      return <svg {...common}><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>;
-    case 'check':
-      return <svg {...common}><polyline points="20 6 9 17 4 12" /></svg>;
-    case 'clock':
-      return <svg {...common}><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15.5 14" /></svg>;
-    case 'user':
-      return <svg {...common}><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" /></svg>;
-    case 'lock':
-      return <svg {...common}><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>;
-    case 'waiting':
-      return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="M12 8v4l2.5 2.5" /></svg>;
-    case 'processing':
-      return <svg {...common}><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>;
-    case 'plus':
-      return <svg {...common}><circle cx="12" cy="12" r="9" /><line x1="12" y1="8" x2="12" y2="16" /><line x1="8" y1="12" x2="16" y2="12" /></svg>;
-    case 'arrowLeft':
-      return <svg {...common}><line x1="19" y1="12" x2="5" y2="12" /><polyline points="12 19 5 12 12 5" /></svg>;
-    case 'arrowRight':
-      return <svg {...common}><line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" /></svg>;
-    case 'send':
-      return <svg {...common}><line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" /></svg>;
-    case 'eye':
-      return <svg {...common}><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" /><circle cx="12" cy="12" r="3" /></svg>;
-    case 'key':
-      return <svg {...common}><circle cx="7.5" cy="15.5" r="5.5" /><path d="m21 2-9.6 9.6" /><path d="m15.5 7.5 3 3L22 7l-3-3" /></svg>;
-    case 'close':
-      return <svg {...common}><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>;
-    case 'menu':
-      return <svg {...common}><line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="15" y2="12" /><line x1="3" y1="18" x2="21" y2="18" /></svg>;
-    case 'chevronDown':
-      return <svg {...common}><polyline points="6 9 12 15 18 9" /></svg>;
-  }
-}
 
 function BrandLogo({ size = 32, className }: { size?: number; className?: string }) {
   const uid = useId().replace(/:/g, '');
@@ -218,7 +128,8 @@ function DangerOrbitBadge() {
   );
 }
 
-function TicketStatusDonut({ tickets }: { tickets: Ticket[] }) {
+function TicketStatusDonut({ tickets, loading = false }: { tickets: Ticket[]; loading?: boolean }) {
+  if (loading) return <div className="donut-card-body donut-loading" role="status">正在加载状态分布…</div>;
   const total = tickets.length;
   const segments = [
     { key: 'WAITING', label: '待处理', color: '#059669', count: tickets.filter(t => t.status === 'WAITING').length },
@@ -227,6 +138,7 @@ function TicketStatusDonut({ tickets }: { tickets: Ticket[] }) {
     { key: 'CLOSED_TIMEOUT', label: '已超时结束', color: '#CBD5E1', count: tickets.filter(t => t.status === 'CLOSED_TIMEOUT').length },
   ];
 
+  const nonZeroSegments = segments.filter(seg => seg.count > 0).length;
   const radius = 44;
   const circumference = 2 * Math.PI * radius;
   let offset = 0;
@@ -239,6 +151,7 @@ function TicketStatusDonut({ tickets }: { tickets: Ticket[] }) {
           {total > 0 && segments.map(seg => {
             if (!seg.count) return null;
             const len = (seg.count / total) * circumference;
+            const segmentLen = nonZeroSegments === 1 ? circumference : Math.max(len - 1.5, 2);
             const dashOffset = -offset;
             offset += len;
             return (
@@ -250,7 +163,7 @@ function TicketStatusDonut({ tickets }: { tickets: Ticket[] }) {
                 fill="none"
                 stroke={seg.color}
                 strokeWidth="12"
-                strokeDasharray={`${Math.max(len - 1.5, 0)} ${circumference}`}
+                strokeDasharray={`${segmentLen} ${circumference}`}
                 strokeDashoffset={dashOffset}
                 transform="rotate(-90 60 60)"
               />
@@ -266,10 +179,10 @@ function TicketStatusDonut({ tickets }: { tickets: Ticket[] }) {
         {segments.map(seg => {
           const pct = total ? Math.round((seg.count / total) * 100) : 0;
           return (
-            <li key={seg.key}>
+            <li key={seg.key} className={seg.count === 0 ? 'is-zero' : undefined}>
               <i style={{ background: seg.color }} />
               <span className="legend-name">{seg.label}</span>
-              <span className="legend-val">{seg.count} ({pct}%)</span>
+              <span className="legend-val">{seg.count}<small>单 · {pct}%</small></span>
             </li>
           );
         })}
@@ -304,174 +217,22 @@ function useToast() {
   return { toast, show };
 }
 
-function Button({
-  children,
-  variant = 'primary',
-  size = 'md',
-  ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'outlineBlue' | 'danger' | 'ghost'; size?: 'md' | 'sm' }) {
-  return <button className={`button ${variant}${size === 'sm' ? ' sm' : ''}`} {...props}>{children}</button>;
-}
-
-type SelectOption = { value: string; label: string };
-
-function SelectField({
-  value,
-  defaultValue,
-  onChange,
-  options,
-  name,
-  disabled,
-  ariaLabel,
-  className,
-}: {
-  value?: string;
-  defaultValue?: string;
-  onChange?: (value: string) => void;
-  options: SelectOption[];
-  name?: string;
-  disabled?: boolean;
-  ariaLabel?: string;
-  className?: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const [internalValue, setInternalValue] = useState(defaultValue);
-  const [menuPos, setMenuPos] = useState<{ left: number; width: number; top: number; bottom: number; up: boolean } | null>(null);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (value === undefined) setInternalValue(defaultValue);
-  }, [defaultValue, value]);
-
-  const resolvedValue = useMemo(() => {
-    if (value !== undefined) return value;
-    if (internalValue !== undefined && options.some(item => item.value === internalValue)) return internalValue;
-    if (defaultValue !== undefined && options.some(item => item.value === defaultValue)) return defaultValue;
-    return options[0]?.value ?? '';
-  }, [value, internalValue, defaultValue, options]);
-
-  const selectedOption = options.find(item => item.value === resolvedValue) ?? options[0];
-
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (wrapRef.current?.contains(target) || menuRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    const handleScroll = (event: Event) => {
-      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) return;
-      setOpen(false);
-    };
-    const handleResize = () => setOpen(false);
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('scroll', handleScroll, true);
-    window.addEventListener('resize', handleResize);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('scroll', handleScroll, true);
-      window.removeEventListener('resize', handleResize);
-    };
-  }, [open]);
-
-  function toggleMenu() {
-    if (disabled) return;
-    if (open) {
-      setOpen(false);
-      return;
-    }
-    if (!triggerRef.current) return;
-    const rect = triggerRef.current.getBoundingClientRect();
-    const width = Math.min(Math.max(rect.width, 132), window.innerWidth - 16);
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    const spaceBelow = window.innerHeight - rect.bottom - 8;
-    const estimatedHeight = Math.min(options.length * 36 + 10, 260);
-    const up = spaceBelow < estimatedHeight && rect.top > spaceBelow;
-    setMenuPos({
-      left,
-      width,
-      top: rect.bottom + 4,
-      bottom: window.innerHeight - rect.top + 4,
-      up,
-    });
-    setOpen(true);
-  }
-
-  function selectOption(nextValue: string) {
-    if (value === undefined) setInternalValue(nextValue);
-    onChange?.(nextValue);
-    setOpen(false);
-    triggerRef.current?.focus();
-  }
-
-  return (
-    <div ref={wrapRef} className={`select-field${open ? ' open' : ''}${disabled ? ' disabled' : ''}${className ? ` ${className}` : ''}`}>
-      {name && <input type="hidden" name={name} value={resolvedValue} />}
-      <button
-        ref={triggerRef}
-        type="button"
-        className="select-trigger"
-        disabled={disabled}
-        aria-label={ariaLabel}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={toggleMenu}
-      >
-        <span className="select-value">{selectedOption?.label ?? ''}</span>
-        <Icon name="chevronDown" size={14} className="select-chevron" />
-      </button>
-      {open && menuPos && (
-        <div
-          ref={menuRef}
-          className="select-menu"
-          role="listbox"
-          onClick={event => event.stopPropagation()}
-          style={{
-            left: menuPos.left,
-            width: menuPos.width,
-            ...(menuPos.up ? { bottom: menuPos.bottom } : { top: menuPos.top }),
-          }}
-        >
-          {options.map(option => {
-            const active = option.value === resolvedValue;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={`select-option${active ? ' active' : ''}`}
-                onClick={() => selectOption(option.value)}
-              >
-                <span>{option.label}</span>
-                {active && <Icon name="check" size={13} />}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function matchesTicketId(id: string, keyword: string): boolean {
   const normalizedId = id.toLowerCase();
   const normalizedQuery = keyword.replace(/^#+/, '');
   return normalizedId.includes(keyword) || (Boolean(normalizedQuery) && normalizedId.includes(normalizedQuery));
 }
 
-function StatusBadge({ status, transferred }: { status: Ticket['status']; transferred?: boolean }) {
-  return <span className={`status ${status === 'WAITING' && transferred ? 'transferred' : status.toLowerCase()}`}>{status === 'WAITING' && transferred ? '待处理(转单)' : statusText[status]}</span>;
+function StatusBadge({ ticket }: { ticket: Ticket }) {
+  const waiting = ticket.status === 'WAITING';
+  const assignment = ticket.transferred ? '转单' : ticket.targetAccountId ? '指定' : '';
+  return <span className={`status ${ticket.status.toLowerCase()}`}>{waiting && assignment ? `待处理(${assignment})` : statusText[ticket.status]}</span>;
+}
+
+function TicketAssignmentBadge({ ticket }: { ticket: Ticket }) {
+  if (ticket.status === 'WAITING') return null;
+  if (ticket.transferred) return <span className="ticket-assignment transferred">转单</span>;
+  return ticket.targetAccountId ? <span className="ticket-assignment directed">指定</span> : null;
 }
 
 function Empty({ title, children, action }: { title?: string; children: ReactNode; action?: ReactNode }) {
@@ -538,7 +299,7 @@ function CopyButton({ value, onCopy, label = '复制' }: { value: string; onCopy
 const webhookEventLabels: Record<WebhookEventType | 'webhook.test', string> = {
   'ticket.created': '新工单',
   'ticket.processing': '开始处理',
-  'ticket.message.agent': '客服回复',
+  'ticket.message.agent': '企业成员回复',
   'ticket.message.robot': 'AI 追问',
   'ticket.closed.manual': '主动结束',
   'ticket.closed.timeout': '超时结束',
@@ -920,6 +681,7 @@ function Login({ onLogin }: {
 }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -989,37 +751,122 @@ function Login({ onLogin }: {
         </Modal>
       )}
       <div className="login-shell">
-        <section className="login-intro">
+        <section className="login-intro" aria-label="平台介绍">
           <div className="brand-lockup">
-            <div className="brand-mark"><BrandLogo size={40} /></div>
-            <div><b>AI协作台</b><span>AI × Human Workbench</span></div>
+            <div className="brand-mark"><BrandLogo size={42} /></div>
+            <div>
+              <b>Blank Desk</b>
+              <span>AI 与企业协同工作台</span>
+            </div>
           </div>
-          <h1>在关键节点接入人工，<br />让 AI 协作更可控。</h1>
-          <div className="login-steps">
-            <article><span>01</span><div><b>按需发起协作请求</b><small>信息不足或需人工确认时，AI 可通过接口创建工单</small></div></article>
-            <article><span>02</span><div><b>实时沟通明确结论</b><small>客服预览上下文后介入处理，在会话中给出指示或答复</small></div></article>
-            <article><span>03</span><div><b>结果回传接续流程</b><small>人工回复同步回流至调用方，辅助后续任务继续推进</small></div></article>
+
+          <h1>
+            让 AI 高效执行，
+            <span className="login-title-accent">关键节点由企业成员协同把关</span>
+          </h1>
+
+          <div className="login-preview-card" aria-hidden="true">
+            <div className="login-preview-chrome">
+              <div className="macos-traffic-lights">
+                <i className="dot-close" />
+                <i className="dot-min" />
+                <i className="dot-max" />
+              </div>
+              <div className="login-preview-address">
+                <Icon name="lock" size={10} />
+                <span>Blank Desk · 生产发布审批</span>
+              </div>
+              <span className="status processing">处理中</span>
+            </div>
+            <div className="login-preview-stream">
+              <div className="login-preview-row is-ai">
+                <span className="login-preview-avatar is-ai" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="4" y="8" width="16" height="11" rx="3" />
+                    <path d="M12 4v4" />
+                    <circle cx="12" cy="3.5" r="1" fill="currentColor" stroke="none" />
+                    <circle cx="9.5" cy="13.5" r="1.2" fill="currentColor" stroke="none" />
+                    <circle cx="14.5" cy="13.5" r="1.2" fill="currentColor" stroke="none" />
+                  </svg>
+                </span>
+                <div className="login-preview-bubble">
+                  <div className="login-preview-meta">
+                    <span className="role-badge compact robot">AI</span>
+                    <b>运维 AI 发起审批</b>
+                  </div>
+                  <p>测试与备份已完成，申请将镜像更新至线上节点。</p>
+                </div>
+              </div>
+              <div className="login-preview-row is-member">
+                <Avatar small name="Alex" color="#0147EB" />
+                <div className="login-preview-bubble">
+                  <div className="login-preview-meta">
+                    <b>成员 Alex 提交结论</b>
+                    <span className="role-badge compact agent">企业成员</span>
+                  </div>
+                  <p>允许执行 · 已核对发布窗口与回滚预案。</p>
+                </div>
+              </div>
+              <div className="login-preview-foot">
+                <span><code>ticket.approval.completed</code> 已投递至业务系统</span>
+                <em>全程可追溯</em>
+              </div>
+            </div>
           </div>
         </section>
 
         <section className="login-card">
           <div className="login-mobile-brand">
-            <div className="brand-mark"><BrandLogo size={40} /></div>
-            <div><b>AI协作台</b><small>人机协同工作台</small></div>
+            <div className="brand-mark"><BrandLogo size={38} /></div>
+            <div><b>Blank Desk</b><small>AI 与企业协同工作台</small></div>
           </div>
-          <div className="login-page-heading"><span>HUMAN-IN-THE-LOOP</span><h2>登录工作台</h2></div>
+          <div className="login-card-head">
+            <span className="login-card-chip"><Icon name="lock" size={12} />企业统一登录</span>
+            <h2>登录协同工作台</h2>
+            <p className="login-card-sub">使用管理员或企业成员账号进入对应工作空间</p>
+          </div>
           <form onSubmit={submit}>
-            <div className="input-icon-field">
-              <Icon name="user" size={16} />
-              <input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" placeholder="请输入账号" aria-label="账号" />
-            </div>
-            <div className="input-icon-field">
-              <Icon name="lock" size={16} />
-              <input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" placeholder="请输入密码" aria-label="密码" />
-            </div>
-            {error && <div className="form-error">{error}</div>}
+            <label className="login-field">
+              <span>账号</span>
+              <div className="input-icon-field">
+                <Icon name="user" size={16} />
+                <input
+                  value={username}
+                  onChange={e => setUsername(e.target.value)}
+                  autoComplete="username"
+                  placeholder="请输入登录账号"
+                  aria-label="账号"
+                  autoFocus
+                />
+              </div>
+            </label>
+            <label className="login-field">
+              <span>密码</span>
+              <div className="input-icon-field has-trailing">
+                <Icon name="lock" size={16} />
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  placeholder="请输入登录密码"
+                  aria-label="密码"
+                />
+                <button
+                  type="button"
+                  className="input-trailing-btn"
+                  onClick={() => setShowPassword(value => !value)}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  title={showPassword ? '隐藏密码' : '显示密码'}
+                >
+                  <Icon name={showPassword ? 'eyeOff' : 'eye'} size={16} />
+                </button>
+              </div>
+            </label>
+            {error && <div className="form-error" role="alert">{error}</div>}
             <Button type="submit" disabled={loading}>{loading ? '登录中…' : '登录'}</Button>
           </form>
+          <p className="login-card-foot">成员账号由管理员统一分配 · 支持两步动态验证</p>
         </section>
       </div>
     </main>
@@ -1033,8 +880,17 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [loadingData, setLoadingData] = useState(false);
+  const [hasLoadedData, setHasLoadedData] = useState(false);
+  const projectDataRequest = useRef(0);
   const [collapsed, setCollapsed] = useState(false);
-  const [section, setSection] = useState<'overview' | 'projects' | 'accounts' | 'integration' | 'tickets' | 'webhooks' | 'settings'>('overview');
+  const [section, setSection] = useState<'overview' | 'projects' | 'accounts' | 'integration' | 'tickets' | 'webhooks' | 'settings' | 'roles'>('overview');
+  const [permissionRoles, setPermissionRoles] = useState<PermissionRole[]>([]);
+  const [roleCatalog, setRoleCatalog] = useState<PermissionDefinition[]>([]);
+  const loadRoles = useCallback(async () => {
+    try { const data = await api<{ roles: PermissionRole[]; permissionCatalog: PermissionDefinition[] }>('/api/roles'); setPermissionRoles(data.roles); setRoleCatalog(data.permissionCatalog); }
+    catch (error) { show(error instanceof Error ? error.message : '加载角色失败'); }
+  }, [show]);
+  useEffect(() => { void loadRoles(); }, [loadRoles]);
   const [accountAvatar, setAccountAvatar] = useState<string | null>(null);
   const [avatarReading, setAvatarReading] = useState(false);
   const [savingAccount, setSavingAccount] = useState(false);
@@ -1060,7 +916,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
   const [accountToDelete, setAccountToDelete] = useState<Account | null>(null);
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [detailTicket, setDetailTicket] = useState<Ticket | null>(null);
-  const [accountFilters, setAccountFilters] = useState({ username: '', displayName: '', role: '', status: '' });
+  const [accountFilters, setAccountFilters] = useState({ username: '', displayName: '', role: '', roleId: '', status: '' });
   const [ticketFilters, setTicketFilters] = useState({ status: '', keyword: '' });
   const accountRef = useRef(account);
   accountRef.current = account;
@@ -1082,6 +938,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
 
   const loadProjectData = useCallback(async () => {
     if (!selected) return;
+    const requestId = ++projectDataRequest.current;
     setLoadingData(true);
     try {
       if (selected === 'all') {
@@ -1089,20 +946,27 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
           Promise.all(projects.map(item => api<{ accounts: Account[] }>(`/api/projects/${item.id}/accounts`))),
           api<{ tickets: Ticket[] }>('/api/admin/tickets'),
         ]);
+        if (requestId !== projectDataRequest.current) return;
         setAccounts(accountGroups.flatMap(item => item.accounts));
         setTickets(ticketData.tickets);
+        setHasLoadedData(true);
         return;
       }
       const [accountData, ticketData] = await Promise.all([
         api<{ accounts: Account[] }>(`/api/projects/${selected}/accounts`),
         api<{ tickets: Ticket[] }>(`/api/admin/tickets?projectId=${selected}`),
       ]);
+      if (requestId !== projectDataRequest.current) return;
       setAccounts(accountData.accounts);
       setTickets(ticketData.tickets);
+      setHasLoadedData(true);
     } catch (error) {
-      show(error instanceof Error ? error.message : '加载数据失败');
+      if (requestId === projectDataRequest.current) show(error instanceof Error ? error.message : '加载数据失败');
     } finally {
-      setLoadingData(false);
+      if (requestId === projectDataRequest.current) {
+        setLoadingData(false);
+        setHasLoadedData(true);
+      }
     }
   }, [projects, selected, show]);
   const loadProjectDataRef = useRef(loadProjectData);
@@ -1114,7 +978,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
     let active = true;
     void api<{ onlineAgentIds: string[] }>('/api/admin/agents/presence')
       .then(data => { if (active) setOnlineAgentIds(new Set(data.onlineAgentIds)); })
-      .catch(error => show(error instanceof Error ? error.message : '加载客服在线状态失败'));
+      .catch(error => show(error instanceof Error ? error.message : '加载企业成员在线状态失败'));
     const socket = io({ auth: { token: sessionToken } });
     socket.on('connect', () => {
       void loadProjectDataRef.current();
@@ -1125,6 +989,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
       setTickets(current => current.map(ticket => updateTicketProfile(ticket, profile)));
       if (profile.id === account.id) onUpdate({ ...accountRef.current, ...profile });
     });
+    socket.on('roles.updated', () => { void loadRoles(); void loadProjectDataRef.current(); });
     socket.on('agent.presence', (event: { agentId: string; online: boolean }) => {
       setOnlineAgentIds(current => {
         const next = new Set(current);
@@ -1142,6 +1007,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
     return (!username || item.username.toLowerCase().includes(username))
       && (!displayName || item.displayName.toLowerCase().includes(displayName))
       && (!accountFilters.role || item.role === accountFilters.role)
+      && (!accountFilters.roleId || item.roleId === accountFilters.roleId)
       && (!accountFilters.status || item.status === accountFilters.status);
   }), [accounts, accountFilters]);
 
@@ -1158,7 +1024,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
     });
   }, [tickets, ticketFilters]);
 
-  const hasAccountFilter = Boolean(accountFilters.username.trim() || accountFilters.displayName.trim() || accountFilters.role || accountFilters.status);
+  const hasAccountFilter = Boolean(accountFilters.username.trim() || accountFilters.displayName.trim() || accountFilters.role || accountFilters.roleId || accountFilters.status);
   const hasTicketFilter = Boolean(ticketFilters.status || ticketFilters.keyword.trim());
 
   async function saveProject(event: FormEvent<HTMLFormElement>) {
@@ -1270,19 +1136,21 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
     try {
       const projectId = String(form.get('projectId') || (selected === 'all' ? projects[0]?.id ?? '' : selected));
       if (!projectId) throw new Error('请先创建项目');
-      const data = await api<{ account: Account; apiKey?: string; imWarning?: string }>(`/api/projects/${projectId}/accounts`, {
+      const data = await api<{ account: Account; apiKey?: string }>(`/api/projects/${projectId}/accounts`, {
         method: 'POST',
         body: JSON.stringify({
           username: form.get('username'),
           displayName: form.get('displayName'),
+          description: form.get('description'),
           role: form.get('role'),
+          roleId: form.get('roleId') || undefined,
           password: form.get('password') || undefined,
           avatarUrl: accountAvatar,
         }),
       });
       setCreatedAccountResult({ account: data.account, apiKey: data.apiKey });
       await loadProjectData();
-      show(data.imWarning ? '账号已创建，资料同步暂未完成' : '账号已创建');
+      show('账号已创建');
     } catch (error) {
       show(error instanceof Error ? error.message : '创建失败');
     } finally {
@@ -1299,6 +1167,8 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
       const result = await api<{ account: Account }>(`/api/projects/${editingAccount.projectId}/accounts/${editingAccount.id}`, {
         method: 'PATCH', body: JSON.stringify({
           displayName: form.get('displayName'), status: form.get('status'),
+          roleId: form.get('roleId') || undefined,
+          description: form.get('description'),
           avatarUrl: accountAvatar,
           password: form.get('password') || undefined,
         }),
@@ -1358,18 +1228,20 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
 
   const navItems: Array<{ key: typeof section; icon: IconName; label: string }> = [
     { key: 'overview', icon: 'overview', label: '概览' },
+    { key: 'tickets', icon: 'tickets', label: '工单记录' },
     { key: 'projects', icon: 'projects', label: '项目管理' },
     { key: 'accounts', icon: 'accounts', label: '账号管理' },
-    { key: 'tickets', icon: 'tickets', label: '工单记录' },
+    { key: 'roles', icon: 'key', label: '角色设置' },
     { key: 'webhooks', icon: 'webhook', label: '推送配置' },
     { key: 'integration', icon: 'docs', label: '接入文档' },
-    { key: 'settings', icon: 'key', label: '系统设置' },
+    { key: 'settings', icon: 'settings', label: '系统设置' },
   ];
 
   const sectionTitleMap = {
     overview: '概览',
     projects: '项目管理',
     accounts: '账号管理',
+    roles: '角色设置',
     tickets: '工单记录',
     webhooks: '推送配置',
     integration: '接入文档',
@@ -1382,7 +1254,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
         <div className="sidebar-top">
           <div className="logo">
             <span className="logo-mark"><BrandLogo size={32} /></span>
-            <b className="logo-text">AI协作台</b>
+            <b className="logo-text">Blank Desk</b>
           </div>
           <button type="button" className="mobile-logout" onClick={onLogout}>
             <Icon name="logout" size={14} /><span>退出</span>
@@ -1411,8 +1283,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
             </div>
           </div>
           <div className="header-right">
-            <a className="workbench-link" href={selected === 'all' ? '/agent' : `/agent?projectId=${encodeURIComponent(selected)}`} target="_blank" rel="noopener noreferrer"><Icon name="tickets" size={14} />打开客服页</a>
-            <span className="live-dot"><i /> 服务正常</span>
+            <a className="workbench-link" href={selected === 'all' ? '/agent' : `/agent?projectId=${encodeURIComponent(selected)}`} target="_blank" rel="noopener noreferrer"><Icon name="tickets" size={14} />打开协同工作台</a>
             <div className="header-user">
               <Avatar name={account.displayName} url={account.avatarUrl} color={account.avatarColor} />
               <span>{account.displayName}</span>
@@ -1425,76 +1296,107 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
         </header>
 
         <div className="admin-content">
-          {section === 'overview' && (
-            <>
-              <div className="page-title">
-                <div><h1>业务概览</h1><p>查看所选项目的账号、工单与协作状态</p></div>
-                <label className="project-filter">
-                  项目筛选
-                  <SelectField value={selected} onChange={setSelected} options={[{ value: 'all', label: '全部项目' }, ...projects.map(item => ({ value: item.id, label: item.name }))]} />
-                </label>
-              </div>
-
-              <section className="panel kpi-strip">
-                <article className="kpi-item">
-                  <IsoIcon kind="waiting" />
-                  <div>
-                    <span>待处理工单</span>
-                    <strong>{tickets.filter(t => t.status === 'WAITING').length}</strong>
-                    <small>等待客服开始处理</small>
+          {section === 'overview' && (() => {
+            const initialLoading = !hasLoadedData && (loadingData || !selected);
+            const scopeLabel = selectedProject ? selectedProject.name : '全部项目';
+            const waitingCount = tickets.filter(t => t.status === 'WAITING').length;
+            const processingCount = tickets.filter(t => t.status === 'PROCESSING').length;
+            const agentCount = accounts.filter(a => a.role === 'AGENT').length;
+            const onlineCount = accounts.filter(a => a.role === 'AGENT' && onlineAgentIds.has(a.id)).length;
+            const recentTickets = tickets.slice(0, 8);
+            return (
+              <div className={`overview-page${loadingData && hasLoadedData ? ' is-updating' : ''}`}>
+                <div className="page-title overview-page-title">
+                  <div><h1>业务概览</h1><p>查看所选项目的账号、工单与协作状态</p></div>
+                  <div className="overview-toolbar">
+                    {loadingData && hasLoadedData && <span className="overview-sync-note" role="status">同步中…</span>}
+                    <label className="project-filter overview-project-filter">
+                      <span>项目筛选</span>
+                      <SelectField value={selected} onChange={setSelected} options={[{ value: 'all', label: '全部项目' }, ...projects.map(item => ({ value: item.id, label: item.name }))]} />
+                    </label>
                   </div>
-                </article>
-                <article className="kpi-item">
-                  <IsoIcon kind="processing" />
-                  <div>
-                    <span>处理中</span>
-                    <strong>{tickets.filter(t => t.status === 'PROCESSING').length}</strong>
-                    <small>{selectedProject ? `${selectedProject.idleTimeoutMinutes} 分钟无消息结束` : '按项目超时规则结束'}</small>
-                  </div>
-                </article>
-                <article className="kpi-item">
-                  <IsoIcon kind="agent" />
-                  <div>
-                    <span>客服账号</span>
-                    <strong>{accounts.filter(a => a.role === 'AGENT').length}</strong>
-                    <small>{accounts.filter(a => a.role === 'AGENT' && onlineAgentIds.has(a.id)).length} 人在线</small>
-                  </div>
-                </article>
-                <article className="kpi-item">
-                  <IsoIcon kind="robot" />
-                  <div>
-                    <span>AI 账号</span>
-                    <strong>{robots.length}</strong>
-                    <small>通过 API 发起工单</small>
-                  </div>
-                </article>
-              </section>
-
-              <section className="overview-grid">
-                <div className="panel">
-                  <div className="panel-head">
-                    <div><h3>最新工单</h3><p>项目内最近发起的求助记录</p></div>
-                    <button type="button" className="link" onClick={() => setSection('tickets')}>查看全部 <Icon name="arrowRight" size={13} /></button>
-                  </div>
-                  <TicketTable tickets={tickets.slice(0, 6)} showProject={selected === 'all'} compact onInspect={setDetailTicket} />
                 </div>
 
-                <div className="overview-side">
-                  <div className="panel">
-                    <div className="panel-head">
-                      <div><h3>工单状态分布</h3><p>{selectedProject ? selectedProject.name : '全部项目'}实时统计</p></div>
+                <section className="panel kpi-strip" aria-busy={loadingData}>
+                  <article className="kpi-item">
+                    <IsoIcon kind="waiting" />
+                    <div>
+                      <span>待处理工单</span>
+                      <strong>{initialLoading ? '—' : waitingCount}</strong>
+                      <small>等待企业成员开始处理</small>
                     </div>
-                    <TicketStatusDonut tickets={tickets} />
+                  </article>
+                  <article className="kpi-item">
+                    <IsoIcon kind="processing" />
+                    <div>
+                      <span>处理中工单</span>
+                      <strong>{initialLoading ? '—' : processingCount}</strong>
+                      <small>{selectedProject ? `${selectedProject.idleTimeoutMinutes} 分钟无消息结束` : '按项目超时规则结束'}</small>
+                    </div>
+                  </article>
+                  <article className="kpi-item">
+                    <IsoIcon kind="agent" />
+                    <div>
+                      <span>企业成员账号</span>
+                      <strong>{initialLoading ? '—' : agentCount}</strong>
+                      <small>{initialLoading ? '加载在线状态…' : `${onlineCount} 人在线`}</small>
+                    </div>
+                  </article>
+                  <article className="kpi-item">
+                    <IsoIcon kind="robot" />
+                    <div>
+                      <span>AI 账号</span>
+                      <strong>{initialLoading ? '—' : robots.length}</strong>
+                      <small>通过 API 发起工单</small>
+                    </div>
+                  </article>
+                </section>
+
+                <section className="overview-grid" aria-busy={loadingData}>
+                  <div className="panel overview-tickets-card">
+                    <div className="panel-head">
+                      <div>
+                        <h3>最新工单</h3>
+                        <p>{scopeLabel} · {initialLoading ? '加载中…' : tickets.length ? `最近 ${recentTickets.length} / ${tickets.length} 单` : '暂无记录'}</p>
+                      </div>
+                      <button type="button" className="link" onClick={() => setSection('tickets')}>查看全部 <Icon name="arrowRight" size={13} /></button>
+                    </div>
+                    {initialLoading ? (
+                      <div className="loading overview-table-loading" role="status">正在加载最新工单…</div>
+                    ) : (
+                      <TicketTable
+                        tickets={recentTickets}
+                        showProject={selected === 'all'}
+                        compact
+                        emptyDesc={selectedProject ? `「${selectedProject.name}」还没有收到 AI 协助工单。` : undefined}
+                        onInspect={setDetailTicket}
+                      />
+                    )}
                   </div>
-                </div>
-              </section>
-            </>
-          )}
+
+                  <div className="overview-side">
+                    <div className="panel overview-donut-card">
+                      <div className="panel-head">
+                        <div><h3>工单状态分布</h3><p>{scopeLabel} · 实时状态统计</p></div>
+                      </div>
+                      <TicketStatusDonut tickets={tickets} loading={initialLoading} />
+                    </div>
+                    <div className="panel overview-efficiency-card">
+                      <div className="panel-head">
+                        <div><h3>工单处理效率（{EFFICIENCY_LOOKBACK_DAYS}）</h3><p>{scopeLabel} · 近 {EFFICIENCY_LOOKBACK_DAYS} 天主动结束耗时</p></div>
+                      </div>
+                      <TicketEfficiencyChart tickets={tickets} loading={initialLoading} />
+                    </div>
+                  </div>
+                </section>
+              </div>
+            );
+          })()}
 
           {section === 'projects' && (
             <section>
               <div className="page-title">
-                <div><h1>项目管理</h1><p>项目是 AI 账号、客服账号与工单的数据边界（共 {projects.length} 个项目）</p></div>
+                <div><h1>项目管理</h1><p>项目是 AI 账号、企业成员账号与工单的数据边界（共 {projects.length} 个项目）</p></div>
               </div>
               <div className="panel">
                 <div className="table-toolbar">
@@ -1524,7 +1426,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
                     </table>
                   </div>
                 ) : (
-                  <Empty title="还没有项目" action={<Button onClick={() => setShowProjectForm(true)}>+ 新建项目</Button>}>请先创建一个项目，用于隔离 AI 账号、客服账号与工单。</Empty>
+                  <Empty title="还没有项目" action={<Button onClick={() => setShowProjectForm(true)}>+ 新建项目</Button>}>请先创建一个项目，用于隔离 AI 账号、企业成员账号与工单。</Empty>
                 )}
               </div>
             </section>
@@ -1533,15 +1435,16 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
           {section === 'accounts' && (
             <section>
               <div className="page-title">
-                <div><h1>账号管理</h1><p>管理项目下的 AI 与客服账号</p></div>
+                <div><h1>账号管理</h1><p>管理项目下的 AI 与企业成员账号</p></div>
               </div>
-              <div className="filter-panel">
+              <div className="filter-panel accounts-filter-panel">
                 <label>所属项目<SelectField value={selected} onChange={setSelected} options={[{ value: 'all', label: '全部项目' }, ...projects.map(item => ({ value: item.id, label: item.name }))]} /></label>
                 <label>账号<input value={accountFilters.username} onChange={e => setAccountFilters(current => ({ ...current, username: e.target.value }))} placeholder="搜索登录账号" /></label>
                 <label>昵称 / 展示名称<input value={accountFilters.displayName} onChange={e => setAccountFilters(current => ({ ...current, displayName: e.target.value }))} placeholder="搜索昵称 / 展示名称" /></label>
-                <label>角色<SelectField value={accountFilters.role} onChange={role => setAccountFilters(current => ({ ...current, role }))} options={[{ value: '', label: '全部角色' }, { value: 'ROBOT', label: 'AI' }, { value: 'AGENT', label: '客服' }]} /></label>
+                <label>角色类型<SelectField value={accountFilters.role} onChange={role => setAccountFilters(current => ({ ...current, role, roleId: '' }))} options={[{ value: '', label: '全部类型' }, { value: 'ROBOT', label: 'AI' }, { value: 'AGENT', label: '企业成员' }]} /></label>
+                <label>角色<SelectField value={accountFilters.roleId} onChange={roleId => setAccountFilters(current => ({ ...current, roleId }))} options={[{ value: '', label: '全部角色' }, ...permissionRoles.filter(role => !accountFilters.role || role.roleType === (accountFilters.role === 'ROBOT' ? 'AI' : 'MEMBER')).map(role => ({ value: role.id, label: role.name }))]} /></label>
                 <label>状态<SelectField value={accountFilters.status} onChange={status => setAccountFilters(current => ({ ...current, status }))} options={[{ value: '', label: '全部状态' }, { value: 'ACTIVE', label: '正常' }, { value: 'DISABLED', label: '已停用' }]} /></label>
-                <Button type="button" variant="secondary" onClick={() => setAccountFilters({ username: '', displayName: '', role: '', status: '' })} disabled={!hasAccountFilter}>
+                <Button type="button" variant="secondary" onClick={() => setAccountFilters({ username: '', displayName: '', role: '', roleId: '', status: '' })} disabled={!hasAccountFilter}>
                   <Icon name="refresh" size={14} /><span>重置</span>
                 </Button>
               </div>
@@ -1553,15 +1456,16 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
                 {filteredAccounts.length ? (
                   <div className="table-scroll">
                     <table>
-                      <thead><tr><th>序号</th><th>昵称 / 展示名称</th><th>账号</th>{selected === 'all' && <th>所属项目</th>}<th>角色</th><th>在线状态</th><th>状态</th><th className="col-action">操作</th></tr></thead>
+                      <thead><tr><th>序号</th><th>昵称 / 展示名称</th><th>账号</th>{selected === 'all' && <th>所属项目</th>}<th>角色类型</th><th>角色</th><th>在线状态</th><th>状态</th><th className="col-action">操作</th></tr></thead>
                       <tbody>
                         {filteredAccounts.map((item, idx) => (
                           <tr key={item.id}>
                             <td className="muted-cell">{idx + 1}</td>
-                            <td><div className="account-name-cell"><Avatar small name={item.displayName} url={item.avatarUrl} color={item.avatarColor} /><b className="cell-clamp-2 sm" title={item.displayName}>{item.displayName}</b></div></td>
+                            <td><div className="account-name-cell"><Avatar small name={item.displayName} url={item.avatarUrl} color={item.avatarColor} /><div><b className="cell-clamp-2 sm" title={item.displayName}>{item.displayName}</b>{item.description && <small className="account-description" title={item.description}>{item.description}</small>}</div></div></td>
                             <td><code className="cell-clamp-2 sm" title={item.username}>{item.username}</code></td>
                             {selected === 'all' && <td><span className="cell-clamp-2 sm" title={projectMap.get(item.projectId ?? '')?.name ?? '--'}>{projectMap.get(item.projectId ?? '')?.name ?? '--'}</span></td>}
-                            <td><span className={`role-badge ${item.role.toLowerCase()}`}>{item.role === 'ROBOT' ? 'AI' : '客服'}</span></td>
+                            <td><span className={`role-badge ${item.role.toLowerCase()}`}>{item.role === 'ROBOT' ? 'AI' : '企业成员'}</span></td>
+                            <td title={item.roleInfo?.description}>{item.roleInfo?.name ?? '—'}</td>
                             <td className="nowrap">{item.role === 'AGENT' ? <span className={`presence-badge ${onlineAgentIds.has(item.id) ? 'online' : 'offline'}`}><i />{onlineAgentIds.has(item.id) ? '在线' : '离线'}</span> : <span className="muted-cell">--</span>}</td>
                             <td className="nowrap"><span className={`status ${item.status === 'ACTIVE' ? 'processing' : 'closed_timeout'}`}>{item.status === 'ACTIVE' ? '正常' : '已停用'}</span></td>
                             <td className="col-action"><div className="table-op-group"><button type="button" className="table-op-btn" onClick={() => { setAccountAvatar(item.avatarUrl); setEditingAccount(item); }}>编辑</button>{item.role === 'ROBOT' && <button type="button" className="table-op-btn" onClick={() => void viewAccountApiKey(item)}>API Key</button>}<button type="button" className="table-op-btn danger-text" onClick={() => setAccountToDelete(item)}>删除</button></div></td>
@@ -1571,22 +1475,24 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
                     </table>
                   </div>
                 ) : accounts.length === 0 ? (
-                  <Empty title="暂无账号" action={<Button onClick={() => setShowAccountForm(true)}>+ 创建账号</Button>}>当前项目范围内还没有 AI 或客服账号。</Empty>
+                  <Empty title="暂无账号" action={<Button onClick={() => setShowAccountForm(true)}>+ 创建账号</Button>}>当前项目范围内还没有 AI 或企业成员账号。</Empty>
                 ) : (
-                  <Empty title="没有符合筛选条件的账号" action={<Button variant="secondary" onClick={() => setAccountFilters({ username: '', displayName: '', role: '', status: '' })}>重置筛选</Button>}>请尝试修改搜索关键词或重置筛选条件。</Empty>
+                  <Empty title="没有符合筛选条件的账号" action={<Button variant="secondary" onClick={() => setAccountFilters({ username: '', displayName: '', role: '', roleId: '', status: '' })}>重置筛选</Button>}>请尝试修改搜索关键词或重置筛选条件。</Empty>
                 )}
               </div>
             </section>
           )}
 
           {section === 'integration' && <IntegrationGuide renderCopy={(value, label) => <CopyButton value={value} onCopy={show} label={label} />} />}
+          {section === 'roles' && <><div className="page-title"><div><h1>角色设置</h1><p>按角色类型配置业务权限，所有项目复用，项目数据仍独立隔离</p></div></div><RoleSettings roles={permissionRoles} catalog={roleCatalog} onReload={loadRoles} /></>}
           {section === 'settings' && (
             <section>
               <div className="page-title">
-                <div><h1>系统设置</h1><p>查看管理员资料、修改登录密码与配置谷歌验证码</p></div>
+                <div><h1>系统设置</h1><p>管理管理员资料与安全验证，配置文件传输限制与允许格式</p></div>
               </div>
               <div className="panel settings-panel">
                 <AccountSettings key={account.id} account={account} onUpdate={onUpdate} />
+                <FileSettings />
               </div>
             </section>
           )}
@@ -1603,7 +1509,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
               <div className="filter-panel tickets-filter-panel">
                 <label>所属项目<SelectField value={selected} onChange={setSelected} options={[{ value: 'all', label: '全部项目' }, ...projects.map(item => ({ value: item.id, label: item.name }))]} /></label>
                 <label>工单状态<SelectField value={ticketFilters.status} onChange={status => setTicketFilters(current => ({ ...current, status }))} options={[{ value: '', label: '全部状态' }, { value: 'WAITING', label: '待处理' }, { value: 'PROCESSING', label: '处理中' }, { value: 'CLOSED_MANUAL', label: '已主动结束' }, { value: 'CLOSED_TIMEOUT', label: '已超时结束' }]} /></label>
-                <label>关键词<input value={ticketFilters.keyword} onChange={e => setTicketFilters(current => ({ ...current, keyword: e.target.value }))} placeholder="搜索工单标题、ID、AI 或客服" /></label>
+                <label>关键词<input value={ticketFilters.keyword} onChange={e => setTicketFilters(current => ({ ...current, keyword: e.target.value }))} placeholder="搜索工单标题、ID、AI 或企业成员" /></label>
                 <div className="filter-actions-group">
                   <Button type="button" variant="secondary" onClick={() => setTicketFilters({ status: '', keyword: '' })} disabled={!hasTicketFilter}>
                     <Icon name="refresh" size={14} /><span>重置</span>
@@ -1618,7 +1524,11 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
                   <span className="toolbar-title">工单列表</span>
                   <span className="toolbar-note">共 {filteredTickets.length} 条工单{hasTicketFilter ? `（筛选自 ${tickets.length} 条）` : ''}</span>
                 </div>
-                <TicketTable tickets={filteredTickets} showProject={selected === 'all'} isFiltered={hasTicketFilter} onResetFilter={() => setTicketFilters({ status: '', keyword: '' })} onInspect={setDetailTicket} />
+                {!hasLoadedData && (loadingData || !selected) ? (
+                  <div className="loading" role="status">正在加载工单记录…</div>
+                ) : (
+                  <TicketTable tickets={filteredTickets} showProject={selected === 'all'} isFiltered={hasTicketFilter} onResetFilter={() => setTicketFilters({ status: '', keyword: '' })} onInspect={setDetailTicket} />
+                )}
               </div>
             </section>
           )}
@@ -1654,7 +1564,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
       {accessKeyProject && (
         <Modal title={`${accessKeyProject.name} · 项目接入密钥`} onClose={() => setAccessKeyProject(null)} wide>
           <div className="project-key-modal">
-            <p className="project-key-intro">外部系统使用项目密钥调用开放 API，可分别管理本项目的 AI 账号和主推配置。不要把密钥放在浏览器或模型提示词中。</p>
+            <p className="project-key-intro">外部系统使用项目密钥调用开放 API，可分别管理本项目的企业成员 / AI 账号和推送配置。不要把密钥放在浏览器或模型提示词中。</p>
             {revealedProjectKey && (
               <div className="api-key-banner compact-banner">
                 <div className="banner-title"><div className="banner-icon"><Icon name="key" size={16} /></div><div><b>请立即保存项目密钥</b><span>它只会显示这一次</span></div></div>
@@ -1680,7 +1590,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
           <div className="modal-form">
             <div className="confirm-dialog-body">
               <DangerOrbitBadge />
-              <div><strong>确定删除“{projectToDelete.name}”？</strong><p className="confirm-copy">仅项目下没有任何 AI 和客服账号时可以删除。删除后，该项目的工单记录、推送配置和接入密钥也会一并清理，此操作无法恢复。</p></div>
+              <div><strong>确定删除“{projectToDelete.name}”？</strong><p className="confirm-copy">仅项目下没有任何 AI 和企业成员账号时可以删除。删除后，该项目的工单记录、推送配置和接入密钥也会一并清理，此操作无法恢复。</p></div>
             </div>
             <div className="modal-actions"><Button type="button" variant="secondary" onClick={() => setProjectToDelete(null)} disabled={deletingProject}>取消</Button><Button type="button" variant="danger" onClick={() => void confirmDeleteProject()} disabled={deletingProject}>{deletingProject ? '删除中…' : '确认删除'}</Button></div>
           </div>
@@ -1692,7 +1602,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
           <div className="modal-form">
             <div className="confirm-dialog-body">
               <DangerOrbitBadge />
-              <div><strong>确定删除“{accountToDelete.displayName}”？</strong><p className="confirm-copy">删除后，该{accountToDelete.role === 'ROBOT' ? ' AI ' : '客服'}账号将立即无法{accountToDelete.role === 'ROBOT' ? '使用 API Key 调用接口' : '登录客服工作台'}。历史工单中的昵称和对话仍会保留，此操作无法恢复。</p></div>
+              <div><strong>确定删除“{accountToDelete.displayName}”？</strong><p className="confirm-copy">删除后，该{accountToDelete.role === 'ROBOT' ? ' AI ' : '企业成员'}账号将立即无法{accountToDelete.role === 'ROBOT' ? '使用 API Key 调用接口' : '登录协同工作台'}。历史工单中的昵称和对话仍会保留，此操作无法恢复。</p></div>
             </div>
             <div className="modal-actions"><Button type="button" variant="secondary" onClick={() => setAccountToDelete(null)} disabled={deletingAccount}>取消</Button><Button type="button" variant="danger" onClick={() => void confirmDeleteAccount()} disabled={deletingAccount}>{deletingAccount ? '删除中…' : '确认删除'}</Button></div>
           </div>
@@ -1704,7 +1614,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
           <div className="modal-form">
             <div className="confirm-dialog-body">
               <DangerOrbitBadge />
-              <div><strong>确定删除“{deleteAccessKey.name}”？</strong><p className="confirm-copy">删除后，使用该密钥的外部项目将立即无法调用 AI 账号和主推配置接口，此操作无法恢复。</p></div>
+              <div><strong>确定删除“{deleteAccessKey.name}”？</strong><p className="confirm-copy">删除后，使用该密钥的外部项目将立即无法调用账号和推送配置接口，此操作无法恢复。</p></div>
             </div>
             <div className="modal-actions"><Button type="button" variant="secondary" onClick={() => setDeleteAccessKey(null)} disabled={deletingProjectKey}>取消</Button><Button type="button" variant="danger" onClick={() => void deleteProjectAccessKey()} disabled={deletingProjectKey}>{deletingProjectKey ? '删除中…' : '确认删除'}</Button></div>
           </div>
@@ -1715,18 +1625,20 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
         <Modal title="创建项目账号" onClose={() => { setShowAccountForm(false); setCreatedAccountResult(null); }}>
           {createdAccountResult ? (
             <div className="modal-form account-created-result">
-              <div className="success-summary"><span>✓</span><div><strong>{createdAccountResult.account.displayName} 已创建</strong><p>{createdAccountResult.account.role === 'ROBOT' ? 'AI 账号可立即使用下方 API Key 调用工单接口。' : '客服可前往客服工作台登录。'}</p></div></div>
+              <div className="success-summary"><span>✓</span><div><strong>{createdAccountResult.account.displayName} 已创建</strong><p>{createdAccountResult.account.role === 'ROBOT' ? 'AI 账号可立即使用下方 API Key 调用工单接口。' : '企业成员可前往协同工作台登录。'}</p></div></div>
               {createdAccountResult.apiKey && <div className="api-key-result"><span>API Key（后续可在账号列表重复查看）</span><code>{createdAccountResult.apiKey}</code><CopyButton value={createdAccountResult.apiKey} onCopy={show} label="复制 API Key" /></div>}
               <div className="modal-actions"><Button type="button" onClick={() => { setShowAccountForm(false); setCreatedAccountResult(null); }}>完成</Button></div>
             </div>
           ) : (
           <form onSubmit={createAccount} className="modal-form horizontal-form">
             <label><span><i>*</i>所属项目</span><SelectField name="projectId" defaultValue={selected === 'all' ? projects[0]?.id : selected} options={projects.map(item => ({ value: item.id, label: item.name }))} /></label>
-            <div className="horizontal-form-row"><span><i>*</i>账号角色</span><div className="role-switch"><button type="button" className={accountRole === 'AGENT' ? 'active' : ''} onClick={() => setAccountRole('AGENT')}>客服账号</button><button type="button" className={accountRole === 'ROBOT' ? 'active' : ''} onClick={() => setAccountRole('ROBOT')}>AI 账号</button></div><input type="hidden" name="role" value={accountRole} /></div>
-            <div className="horizontal-form-row"><span>头像</span><AvatarInput value={accountAvatar} onChange={setAccountAvatar} onReadingChange={setAvatarReading} name={accountRole === 'ROBOT' ? 'AI' : '客服'} /></div>
-            <label><span><i>*</i>昵称 / 展示名称</span><input name="displayName" placeholder={accountRole === 'AGENT' ? '客服小陈' : '运维 AI'} required /></label>
-            <label><span><i>*</i>账号</span><input name="username" placeholder={accountRole === 'AGENT' ? 'service-chen' : 'deploy-bot'} required /></label>
-            {accountRole === 'AGENT' && <label><span><i>*</i>登录密码</span><input name="password" type="password" minLength={6} placeholder="客服登录密码，至少 6 位" required /></label>}
+            <div className="horizontal-form-row"><span><i>*</i>角色类型</span><div className="role-switch"><button type="button" className={accountRole === 'AGENT' ? 'active' : ''} onClick={() => setAccountRole('AGENT')}>企业成员账号</button><button type="button" className={accountRole === 'ROBOT' ? 'active' : ''} onClick={() => setAccountRole('ROBOT')}>AI 账号</button></div><input type="hidden" name="role" value={accountRole} /></div>
+            <RoleField roles={permissionRoles} roleType={accountRole === 'ROBOT' ? 'AI' : 'MEMBER'} />
+            <div className="horizontal-form-row"><span>头像</span><AvatarInput value={accountAvatar} onChange={setAccountAvatar} onReadingChange={setAvatarReading} name={accountRole === 'ROBOT' ? 'AI' : '成员'} /></div>
+            <label><span><i>*</i>昵称 / 展示名称</span><input name="displayName" placeholder={accountRole === 'AGENT' ? '成员小陈' : '运维 AI'} required /></label>
+            <label><span>说明（非必填）</span><textarea name="description" maxLength={1000} rows={3} placeholder="账号的职责、擅长事项或适用场景" /></label>
+            <label><span><i>*</i>账号</span><input name="username" placeholder={accountRole === 'AGENT' ? 'member-chen' : 'deploy-bot'} required /></label>
+            {accountRole === 'AGENT' && <label><span><i>*</i>登录密码</span><input name="password" type="password" minLength={6} placeholder="企业成员登录密码，至少 6 位" required /></label>}
             <div className="modal-actions">
               <Button type="button" variant="secondary" onClick={() => setShowAccountForm(false)}>取消</Button>
               <Button type="submit" disabled={!projects.length || avatarReading || savingAccount}>{avatarReading ? '读取头像中…' : savingAccount ? '创建中…' : '确认创建'}</Button>
@@ -1739,9 +1651,11 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
       {editingAccount && (
         <Modal title="编辑账号" onClose={() => setEditingAccount(null)}>
           <form onSubmit={updateAccount} className="modal-form horizontal-form">
-            <label><span>账号角色</span><div className="readonly-value">{editingAccount.role === 'ROBOT' ? 'AI 账号' : '客服账号'}</div></label>
+            <label><span>角色类型</span><div className="readonly-value">{editingAccount.role === 'ROBOT' ? 'AI' : '企业成员'}</div></label>
+            <RoleField roles={permissionRoles} roleType={editingAccount.role === 'ROBOT' ? 'AI' : 'MEMBER'} defaultValue={editingAccount.roleId} />
             <div className="horizontal-form-row"><span>头像</span><AvatarInput value={accountAvatar} onChange={setAccountAvatar} onReadingChange={setAvatarReading} name={editingAccount.displayName} color={editingAccount.avatarColor} /></div>
             <label><span><i>*</i>昵称 / 展示名称</span><input name="displayName" defaultValue={editingAccount.displayName} required /></label>
+            <label><span>说明（非必填）</span><textarea name="description" defaultValue={editingAccount.description} maxLength={1000} rows={3} /></label>
             <label><span>账号</span><div className="readonly-value account-readonly"><code>{editingAccount.username}</code><small>创建后不可修改</small></div></label>
             <label><span>状态</span><SelectField name="status" defaultValue={editingAccount.status} options={[{ value: 'ACTIVE', label: '正常' }, { value: 'DISABLED', label: '已停用' }]} /></label>
             {editingAccount.role === 'AGENT' && <label><span>重置密码</span><input name="password" type="password" minLength={6} placeholder="留空表示不修改" /></label>}
@@ -1770,6 +1684,7 @@ function TicketTable({
   showProject = false,
   compact = false,
   isFiltered = false,
+  emptyDesc,
   onResetFilter,
   onInspect,
 }: {
@@ -1777,13 +1692,14 @@ function TicketTable({
   showProject?: boolean;
   compact?: boolean;
   isFiltered?: boolean;
+  emptyDesc?: string;
   onResetFilter?: () => void;
   onInspect?: (ticket: Ticket) => void;
 }) {
   if (!tickets.length) {
     return isFiltered && onResetFilter
       ? <Empty title="没有符合筛选条件的工单" action={<Button variant="secondary" onClick={onResetFilter}>重置筛选</Button>}>请尝试切换项目、工单状态或清空搜索关键词。</Empty>
-      : <Empty title="还没有工单">当 AI 发起人工协助请求后，工单将显示在这里。</Empty>;
+      : <Empty title="还没有工单">{emptyDesc ?? '当 AI 发起人工协助请求后，工单将显示在这里。'}</Empty>;
   }
   const inlineProject = compact && showProject;
   const columnProject = !compact && showProject;
@@ -1797,7 +1713,7 @@ function TicketTable({
             {columnProject && <th>所属项目</th>}
             <th>AI</th>
             <th>状态</th>
-            <th>客服</th>
+            <th>企业成员</th>
             <th>创建时间</th>
             {onInspect && <th className="col-action">操作</th>}
           </tr>
@@ -1813,9 +1729,9 @@ function TicketTable({
                 </div>
               </td>
               {columnProject && <td><span className="cell-clamp-2 sm" title={ticket.projectName ?? '--'}>{ticket.projectName ?? '--'}</span></td>}
-              <td><span className="cell-clamp-2 sm" title={ticket.robotName ?? '--'}>{ticket.robotName ?? '--'}</span></td>
-              <td className="nowrap"><div className="ticket-status-badges"><StatusBadge status={ticket.status} transferred={ticket.transferred} />{ticket.type === 'APPROVAL' && <span className="approval-type">审批</span>}</div></td>
-              <td><span className="cell-clamp-2 sm" title={ticket.assigneeName ?? '--'}>{ticket.assigneeName ?? '--'}</span></td>
+              <td>{ticket.robotName ? <span className="cell-clamp-2 sm" title={ticket.robotName}>{ticket.robotName}</span> : <span className="muted-cell">--</span>}</td>
+              <td className={compact ? 'ticket-status-cell' : 'nowrap'}><div className="ticket-status-badges"><StatusBadge ticket={ticket} /><TicketAssignmentBadge ticket={ticket} />{ticket.type === 'APPROVAL' && <span className="approval-type">审批</span>}</div></td>
+              <td>{ticket.assigneeName ? <span className="cell-clamp-2 sm" title={ticket.assigneeName}>{ticket.assigneeName}</span> : <span className="muted-cell">--</span>}</td>
               <td className="nowrap muted-cell">{formatTime(ticket.createdAt)}</td>
               {onInspect && (
                 <td className="col-action">
@@ -1862,12 +1778,13 @@ function TicketDetailModal({ ticket, onClose }: { ticket: Ticket; onClose: () =>
         <div className="ticket-detail-summary">
           <div className="ticket-detail-head">
             <h4>{detail.title}</h4>
-            <StatusBadge status={detail.status} transferred={detail.transferred} />
+            <StatusBadge ticket={detail} />
+            <TicketAssignmentBadge ticket={detail} />
           </div>
           <div className="ticket-detail-meta">
             {detail.projectName && <span>项目：{detail.projectName}</span>}
             <span>AI：{detail.robotName ?? '--'}</span>
-            <span>处理客服：{detail.assigneeName ?? '未分配'}</span>
+            <span>处理账号：{detail.assigneeName ?? '未分配'}</span>
             <span>创建：{formatTime(detail.createdAt)}</span>
             {detail.closedAt && <span>结束：{formatTime(detail.closedAt)}</span>}
           </div>
@@ -1885,10 +1802,11 @@ function TicketDetailModal({ ticket, onClose }: { ticket: Ticket; onClose: () =>
               <div className={`detail-msg ${msg.senderType.toLowerCase()}`} key={msg.id}>
                 <div className="detail-msg-head">
                   <b>{msg.senderName}</b>
-                  <span className="detail-msg-role">{msg.senderType === 'ROBOT' ? 'AI' : msg.senderType === 'AGENT' ? '客服' : '系统'}</span>
+                  <span className="detail-msg-role">{msg.senderType === 'ROBOT' ? 'AI' : msg.senderType === 'AGENT' ? '企业成员' : '系统'}</span>
                   <time>{formatTime(msg.createdAt)}</time>
                 </div>
-                <div className="detail-msg-content">{msg.content}</div>
+                {msg.content && <div className="detail-msg-content">{msg.content}</div>}
+                <MessageAttachments files={msg.attachments} canDownload onError={setError} />
               </div>
             ))
           )}
@@ -1899,10 +1817,10 @@ function TicketDetailModal({ ticket, onClose }: { ticket: Ticket; onClose: () =>
   );
 }
 
-function Modal({ title, onClose, children, wide = false }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+function Modal({ title, onClose, children, wide = false, className }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string }) {
   return (
     <div className="modal-backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
-      <div className={`modal${wide ? ' modal-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
+      <div className={`modal${wide ? ' modal-wide' : ''}${className ? ` ${className}` : ''}`} role="dialog" aria-modal="true" aria-label={title}>
         <div className="modal-head">
           <h3>{title}</h3>
           <button type="button" onClick={onClose} aria-label="关闭弹窗"><Icon name="close" size={18} /></button>
@@ -1929,18 +1847,21 @@ function parseTicketCloseInfo(ticket: Ticket | null) {
     return {
       actor: 'TIMEOUT' as const,
       label: '已超时结束',
-      detail: reason || '连续 20 分钟无新消息，系统自动结束',
+      detail: reason || '长时间无新消息，系统自动结束',
     };
   }
   return {
     actor: 'AGENT' as const,
     label: '已主动结束',
-    detail: reason || '客服已主动结束工单',
+    detail: reason || '企业成员已主动结束工单',
   };
 }
 
 function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout: () => void; onUpdate: (account: Account) => void }) {
+  const [newTicketOpen, setNewTicketOpen] = useState(false);
   const isAdmin = account.role === 'ADMIN';
+  const permissionStamp = JSON.stringify(account.permissions ?? []);
+  const canViewWork = hasPermission(account, 'public.read') || hasPermission(account, 'ticket.read');
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState(() => isAdmin ? new URLSearchParams(window.location.search).get('projectId') || 'all' : account.projectId!);
   const [accountMenu, setAccountMenu] = useState(false);
@@ -1984,7 +1905,7 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
     } finally {
       if (requestId === loadRequestRef.current) setLoading(false);
     }
-  }, [scope, page, pageSize, searchKeyword, statusFilter, isAdmin, projectId, show]);
+  }, [scope, page, pageSize, searchKeyword, statusFilter, isAdmin, projectId, show, permissionStamp]);
   loadRef.current = load;
 
   useEffect(() => {
@@ -2046,6 +1967,13 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
     connection.on('ticket.accepted', refresh);
     connection.on('ticket.closed', refresh);
     connection.on('message.created', refresh);
+    connection.on('account.permissions.updated', (event: { account: Account }) => {
+      if (!active) return;
+      loadRequestRef.current++;
+      setTickets([]); setPagination({ page: 1, pageSize, total: 0, totalPages: 1 });
+      setActiveTicket(null); setNewTicketOpen(false); setPage(1); setScope('waiting');
+      onUpdate(event.account);
+    });
     connection.on('account.profile.updated', (profile: AccountProfile) => {
       setTickets(current => current.map(ticket => updateTicketProfile(ticket, profile)));
       if (profile.id === account.id) onUpdate({ ...accountRef.current, ...profile });
@@ -2081,7 +2009,7 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
   const titles: Record<AgentScope, [string, string]> = {
     all: ['全部工单', '包含待处理及你负责的处理中、已结束工单'],
     waiting: ['待处理工单', '可先点击工单预览完整内容，再开始处理'],
-    processing: ['处理中', '正在与 AI 对话协作，20 分钟无消息自动结束'],
+    processing: ['处理中', '正在与 AI 对话协作，无消息时按项目设置自动结束'],
     closed: ['已结束', '历史协助记录（含 AI 解决说明与结束原因）'],
   };
   const hasFilter = Boolean(keyword.trim() || (scope === 'closed' && statusFilter));
@@ -2097,10 +2025,11 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
       <header className="agent-top">
         <div className="logo">
           <span className="logo-mark"><BrandLogo size={32} /></span>
-          <div><b className="logo-text">AI协作台</b><small className="logo-sub">客服工作台</small></div>
+          <div><b className="logo-text">Blank Desk</b><small className="logo-sub">协同工作台</small></div>
         </div>
         <div className="header-right">
           {isAdmin && <a className="workbench-link" href="/admin">管理后台</a>}
+          {hasPermission(account, 'ticket.create') && <Button type="button" variant="outlineBlue" size="sm" onClick={() => setNewTicketOpen(true)}><Icon name="plus" size={14} />发起工单</Button>}
           <span className="agent-online"><i />在线</span>
           <div className="account-menu-wrap" ref={accountMenuRef}>
             <button
@@ -2134,13 +2063,14 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
           </button>
         </div>
       </header>
+      {newTicketOpen && hasPermission(account, 'ticket.create') && <Modal title="向 AI 发起工单" onClose={() => setNewTicketOpen(false)} wide className="collaboration-modal"><NewCollaborationTicket account={account} projects={projects} initialProjectId={projectId} onClose={() => setNewTicketOpen(false)} onCreated={ticket => { setNewTicketOpen(false); setProjectId(isAdmin ? ticket.projectId : projectId); setScope('processing'); setPage(1); setActiveTicket(ticket.id); void load(); show('对话工单已发起'); }} /></Modal>}
       {settingsOpen && (
         <Modal title="账号设置" onClose={() => setSettingsOpen(false)} wide>
           <AccountSettings key={account.id} account={account} onUpdate={onUpdate} />
         </Modal>
       )}
-      <main className="agent-workspace">
-        <aside className={`agent-ticket-panel${isAdmin ? ' with-project-filter' : ''}`}>
+      <main className={`agent-workspace${canViewWork ? '' : ' no-ticket-access'}`}>
+        {canViewWork && <aside className={`agent-ticket-panel${isAdmin ? ' with-project-filter' : ''}`}>
           {isAdmin && <label className="agent-project-filter">所属项目<SelectField value={projectId} onChange={value => { setProjectId(value); setPage(1); setActiveTicket(null); }} options={[{ value: 'all', label: '全部项目' }, ...projects.map(project => ({ value: project.id, label: project.name }))]} /></label>}
           <div className="agent-title">
             <div><span className="agent-title-eyebrow">INBOX</span><h1>{titles[scope][0]}</h1><p>{titles[scope][1]}</p></div>
@@ -2149,7 +2079,7 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
             </button>
           </div>
           <nav className="agent-tabs" aria-label="工单状态切换">
-            {tabs.map(([key, label]) => (
+            {tabs.filter(([key]) => key === 'closed' ? hasPermission(account, 'history.read') : key === 'processing' ? hasPermission(account, 'ticket.read') : true).map(([key, label]) => (
               <button type="button" key={key} className={scope === key ? 'active' : ''} onClick={() => { setScope(key); setPage(1); setStatusFilter(''); setActiveTicket(null); }}>
                 <span>{label}</span>{scope === key && <em>{pagination.total}</em>}
               </button>
@@ -2185,7 +2115,9 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
                   <button type="button" className="ticket-card-open" onClick={() => setActiveTicket(ticket.id)}>
                     <div className="ticket-list-item-head">
                       <div className="ticket-list-badges">
-                        <StatusBadge status={ticket.status} transferred={ticket.transferred} />
+                        <StatusBadge ticket={ticket} />
+                        {ticket.initiatorId === account.id && <span className="approval-type">我发起的</span>}
+                        <TicketAssignmentBadge ticket={ticket} />
                         {ticket.type === 'APPROVAL' && <span className="approval-type">审批</span>}
                         {aiResolved && <span className="ai-resolved-pill">AI 已解决</span>}
                       </div>
@@ -2235,9 +2167,9 @@ function AgentApp({ account, onLogout, onUpdate }: { account: Account; onLogout:
               </div>
             </div>
           </nav>
-        </aside>
+        </aside>}
         <section className="agent-conversation-panel">
-          {activeTicket ? <ChatPage key={activeTicket} embedded ticketId={activeTicket} ticketSummary={tickets.find(item => item.id === activeTicket) ?? null} account={account} socket={socket} onAccept={accept} onBack={() => { setActiveTicket(null); void load(); }} show={show} />
+          {!canViewWork ? <Empty title="当前角色没有工单查看权限">可以通过账号设置管理个人资料，业务权限请联系管理员。</Empty> : activeTicket ? <ChatPage key={activeTicket} embedded ticketId={activeTicket} ticketSummary={tickets.find(item => item.id === activeTicket) ?? null} account={account} socket={socket} onAccept={accept} onBack={() => { setActiveTicket(null); void load(); }} show={show} />
             : <div className="conversation-empty"><div className="conversation-empty-icon"><Icon name="tickets" size={22} /></div><h2>选择一张工单开始协作</h2><p>点击左侧工单即可查看 AI 的问题摘要与完整对话。待处理工单支持先预览上下文，确认后再点击“开始处理”。</p><div className="conversation-empty-hint"><span><kbd>Enter</kbd> 发送回复</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span></div></div>}
         </section>
       </main>
@@ -2264,9 +2196,8 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
   const [closing, setClosing] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [routeAction, setRouteAction] = useState<'transfer' | 'release' | null>(null);
-  const [routeAgents, setRouteAgents] = useState<Account[]>([]);
-  const [loadingAgents, setLoadingAgents] = useState(false);
-  const [targetAgent, setTargetAgent] = useState('');
+  const [routeRole, setRouteRole] = useState<'AGENT' | 'ROBOT' | null>(null);
+  const [routeTarget, setRouteTarget] = useState<DirectoryAccount | null>(null);
   const [routing, setRouting] = useState(false);
   const [decisionOption, setDecisionOption] = useState('');
   const [decisionInput, setDecisionInput] = useState('');
@@ -2278,7 +2209,14 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const closed = ticket?.status.startsWith('CLOSED');
   const waiting = ticket?.status === 'WAITING';
-  const canReply = ticket?.status === 'PROCESSING' && ticket.assigneeId === account.id;
+  const participant = ticket?.status === 'PROCESSING' && (ticket.assigneeId === account.id || ticket.initiatorId === account.id);
+  const canReply = participant && hasPermission(account, ticket?.type === 'APPROVAL' ? 'approval.decide' : 'chat.reply');
+  const uploads = useAttachments(ticket?.projectId, Boolean(canReply && canSendFiles(account)), ticketId), messageRequestKey = useRequestKey(), decisionRequestKey = useRequestKey();
+  const ownsProcessing = ticket?.status === 'PROCESSING' && ticket.assigneeId === account.id;
+  const transferMember = hasPermission(account, 'transfer.member');
+  const transferAi = hasPermission(account, 'transfer.ai');
+  const canRoute = ownsProcessing && (transferMember || transferAi);
+  const canAccept = waiting && hasPermission(account, ticket?.type === 'APPROVAL' ? 'approval.accept' : 'chat.accept') && (Boolean(ticket?.assigneeId) || hasPermission(account, 'public.read'));
   const idleMinutes = ticket?.idleTimeoutMinutes ?? 20;
   const remaining = useMemo(() => ticket?.expiresAt ? Math.max(0, new Date(ticket.expiresAt).getTime() - now) : 0, [ticket?.expiresAt, now]);
   const remainingUrgent = ticket?.status === 'PROCESSING' && remaining <= 180_000;
@@ -2287,15 +2225,13 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
   const closeInfo = useMemo(() => parseTicketCloseInfo(ticket), [ticket]);
   const ticketSummaryRef = useRef(ticketSummary);
   ticketSummaryRef.current = ticketSummary;
-  const mergeSummary = useCallback((value: Ticket): Ticket => ({
-    ...value,
-    projectName: value.projectName ?? ticketSummaryRef.current?.projectName,
-    robotName: value.robotName ?? ticketSummaryRef.current?.robotName,
-    assigneeName: value.assigneeName ?? ticketSummaryRef.current?.assigneeName,
-    robotAvatarUrl: value.robotAvatarUrl ?? ticketSummaryRef.current?.robotAvatarUrl,
-    robotAvatarColor: value.robotAvatarColor ?? ticketSummaryRef.current?.robotAvatarColor,
-    lastMessage: value.lastMessage ?? ticketSummaryRef.current?.lastMessage,
-  }), []);
+  const ticketDetailsRef = useRef<Ticket | null>(null);
+  const mergeSummary = useCallback((value: Ticket): Ticket => {
+    const previous = ticketDetailsRef.current?.id === value.id ? ticketDetailsRef.current : ticketSummaryRef.current;
+    const merged = mergeTicketDetails(value, previous);
+    ticketDetailsRef.current = merged;
+    return merged;
+  }, []);
 
   const loadRequestRef = useRef(0);
   const load = useCallback(async (silent = false) => {
@@ -2331,6 +2267,7 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
     };
     const onClosed = (value: Ticket) => {
       if (value.id !== ticketId) return;
+      if (!hasPermission(account, 'history.read')) { onBack(); return; }
       setTicket(mergeSummary(value));
       if (value.closeReason?.startsWith('AI 主动结束：')) {
         void load();
@@ -2338,11 +2275,12 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
     };
     const onUpdated = (value: Ticket) => {
       if (value.id !== ticketId) return;
-      if (value.assigneeId && value.assigneeId !== account.id) { show('工单已转给其他客服'); onBack(); }
+      if (value.assigneeId && value.assigneeId !== account.id && value.initiatorId !== account.id) { show('工单已转给其他企业成员'); onBack(); }
       else { join(); void load(true); }
     };
     const onProfileUpdated = (profile: AccountProfile) => {
       setMessages(current => updateMessageProfiles(current, profile));
+      if (ticketDetailsRef.current) ticketDetailsRef.current = updateTicketProfile(ticketDetailsRef.current, profile);
       setTicket(current => current ? updateTicketProfile(current, profile) : current);
     };
     socket.on('message.created', onMessage);
@@ -2363,16 +2301,19 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!content.trim() || sending || !canReply) return;
+    if ((!content.trim() && !uploads.readyIds.length) || uploads.blocked || sending || !canReply) return;
     setSending(true);
     try {
+      const body = { content: content.trim(), attachmentIds: uploads.readyIds };
       const data = await api<{ message: Message; ticket: Ticket }>(`/api/tickets/${ticketId}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ content }),
+        headers: { 'Idempotency-Key': messageRequestKey.get(body) }, body: JSON.stringify(body),
       });
       setMessages(current => current.some(item => item.id === data.message.id) ? current : [...current, data.message]);
       setTicket(mergeSummary(data.ticket));
       setContent('');
+      uploads.clearSent();
+      messageRequestKey.reset();
       if (textareaRef.current) textareaRef.current.style.height = 'auto';
     } catch (error) {
       show(error instanceof Error ? error.message : '发送失败');
@@ -2406,40 +2347,32 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
     }
   }
 
-  async function openRoute(action: 'transfer' | 'release') {
+  function openRoute(action: 'transfer' | 'release') {
     setRouteAction(action);
-    setTargetAgent('');
-    setRouteAgents([]);
-    if (action === 'transfer') {
-      setLoadingAgents(true);
-      try {
-        setRouteAgents((await api<{ agents: Account[] }>(`/api/agents?projectId=${encodeURIComponent(ticket!.projectId)}`)).agents);
-      } catch (error) {
-        show(error instanceof Error ? error.message : '加载客服失败');
-        setRouteAction(null);
-      } finally {
-        setLoadingAgents(false);
-      }
-    }
+    setRouteRole(transferMember && transferAi ? null : transferMember ? 'AGENT' : transferAi ? 'ROBOT' : null);
+    setRouteTarget(null);
   }
 
   async function confirmRoute() {
-    if (!routeAction || routing) return;
+    if (!routeAction || routing || (routeAction === 'transfer' && (!routeRole || !routeTarget))) return;
     setRouting(true);
     try {
-      await api(`/api/tickets/${ticketId}/${routeAction}`, { method: 'POST', body: JSON.stringify({ agentId: targetAgent || undefined }) });
+      await api(`/api/tickets/${ticketId}/${routeAction}`, { method: 'POST', body: JSON.stringify(routeAction === 'transfer' ? { targetAccountId: routeTarget!.id } : {}) });
       setRouteAction(null); show(routeAction === 'transfer' ? '工单已转交' : '工单已释放'); onBack();
     } catch (error) { show(error instanceof Error ? error.message : '操作失败'); } finally { setRouting(false); }
   }
 
   async function submitDecision(event: FormEvent) {
     event.preventDefault();
-    if (sending || !canReply) return;
+    if (sending || uploads.blocked || !canReply) return;
     if (!decisionOption) return show('请选择一项审批选项');
     if (isOtherDecision && !decisionInput.trim()) return show('选择“其他”时必须填写内容');
     setSending(true);
     try {
-      await api(`/api/tickets/${ticketId}/decision`, { method: 'POST', body: JSON.stringify({ option: decisionOption, input: isOtherDecision ? decisionInput.trim() : '' }) });
+      const body = { option: decisionOption, input: isOtherDecision ? decisionInput.trim() : '', attachmentIds: uploads.readyIds };
+      await api(`/api/tickets/${ticketId}/decision`, { method: 'POST', headers: { 'Idempotency-Key': decisionRequestKey.get(body) }, body: JSON.stringify(body) });
+      uploads.clearSent();
+      decisionRequestKey.reset();
       await load(); show('审批结果已提交并回传 AI');
     } catch (error) { show(error instanceof Error ? error.message : '审批失败'); } finally { setSending(false); }
   }
@@ -2468,16 +2401,18 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
         <div className="chat-identity">
           <h2>{ticket?.title ?? '正在加载…'}</h2>
           <div>
-            {ticket && <StatusBadge status={ticket.status} transferred={ticket.transferred} />}
+            {ticket && <StatusBadge ticket={ticket} />}
+            {ticket && <TicketAssignmentBadge ticket={ticket} />}
             {ticket?.projectName && <span className="chat-meta-tag">{ticket.projectName}</span>}
             <span>{ticket?.robotName ?? 'AI'}</span>
             <span>{ticket?.id.slice(0, 8)}</span>
           </div>
         </div>
         <div className="chat-head-actions">
-          {canReply && <><Button type="button" size="sm" variant="secondary" onClick={() => void openRoute('transfer')}>转单</Button><Button type="button" size="sm" variant="secondary" onClick={() => void openRoute('release')}>释放工单</Button></>}
+          {canRoute && <Button type="button" size="sm" variant="secondary" onClick={() => void openRoute('transfer')}>转单</Button>}
+          {ownsProcessing && hasPermission(account, 'ticket.release') && <Button type="button" size="sm" variant="secondary" onClick={() => void openRoute('release')}>释放工单</Button>}
           <button type="button" className={`context-toggle${detailsOpen ? ' active' : ''}`} onClick={() => setDetailsOpen(value => !value)}><Icon name="docs" size={15} /><span>工单信息</span></button>
-          {!closed && !waiting && ticket && <Button type="button" size="sm" variant="danger" onClick={() => setConfirmClose(true)}>结束工单</Button>}
+          {participant && hasPermission(account, 'ticket.close') && <Button type="button" size="sm" variant="danger" onClick={() => setConfirmClose(true)}>结束工单</Button>}
         </div>
       </header>
       {ticket?.status === 'PROCESSING' && (
@@ -2517,7 +2452,7 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
         )
       )}
       <main className="messages" aria-live="polite">
-        <div className="conversation-start"><span>{formatTime(ticket?.createdAt)}</span><p>AI 发起了人工协助工单</p></div>
+        <div className="conversation-start"><span>{formatTime(ticket?.createdAt)}</span><p>{ticket?.initiatorName || 'AI'} 发起了协作工单</p></div>
         {loading && !messages.length ? (
           <div className="loading">正在加载对话…</div>
         ) : (
@@ -2536,9 +2471,10 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
                     <span>{message.senderName}</span>
                     {isAiFinalClose && <em className="msg-tag resolution">AI 解决说明 · 最终回复</em>}
                     <time>{formatTime(message.createdAt)}</time>
-                    <button type="button" className="msg-copy-btn" onClick={() => void copyMessageContent(message.content)} title="复制内容" aria-label="复制消息内容"><Icon name="copy" size={12} /></button>
+                    {message.content && <button type="button" className="msg-copy-btn" onClick={() => void copyMessageContent(message.content)} title="复制内容" aria-label="复制消息内容"><Icon name="copy" size={12} /></button>}
                   </div>
-                  <div className="bubble">{message.content}</div>
+                  {message.content && <div className="bubble">{message.content}</div>}
+                  <MessageAttachments files={message.attachments} canDownload={hasPermission(account, 'file.download')} onError={show} />
                 </div>
               </div>
             );
@@ -2575,7 +2511,7 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
                   )}
                   <div>
                     <span>工单状态</span>
-                    <StatusBadge status={ticket.status} transferred={ticket.transferred} />
+                    <StatusBadge ticket={ticket} />
                   </div>
                 </div>
               </div>
@@ -2584,7 +2520,7 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
                 <b>未提交审批结论</b>
                 <p>该审批工单已结束（{closeInfo?.label ?? '已关闭'}），未产生有效审批结论，不能视为已批准。</p>
               </div>
-            ) : (
+            ) : canReply ? (
               <form className="approval-form" onSubmit={submitDecision}>
                 <fieldset disabled={!canReply || sending}>
                   <div className="approval-fieldset-head">
@@ -2612,10 +2548,11 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
                       placeholder="请输入你的处理意见"
                     />
                   </label>}
+                  {canSendFiles(account) && <AttachmentPicker uploads={uploads} disabled={sending} />}
                   {canReply ? (
                     <div className="approval-actions">
-                      <Button type="submit" disabled={sending || !decisionOption || (isOtherDecision && !decisionInput.trim())}>
-                        {sending ? '正在提交…' : '提交审批结果并结束'}
+                      <Button type="submit" disabled={sending || uploads.blocked || !decisionOption || (isOtherDecision && !decisionInput.trim())}>
+                        {sending ? '正在提交…' : uploads.uploading ? '文件上传中…' : '提交审批结果并结束'}
                       </Button>
                     </div>
                   ) : (
@@ -2623,7 +2560,7 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
                   )}
                 </fieldset>
               </form>
-            )}
+            ) : <div className="approval-preview-hint"><p>审批选项：{ticket.options.join(' / ')}</p><p>{waiting ? '开始处理后可按角色权限提交结论。' : '当前角色没有提交审批结论的权限。'}</p></div>}
           </section>
         )}
         {closed && closeInfo && (
@@ -2635,11 +2572,11 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
       </main>
       {waiting ? (
         <div className="composer composer-waiting">
-          <Button type="button" onClick={() => void acceptFromConversation()} disabled={accepting || !ticket}>
+          {canAccept ? <Button type="button" onClick={() => void acceptFromConversation()} disabled={accepting || !ticket}>
             {accepting ? '正在开始…' : '开始处理'}
-          </Button>
+          </Button> : <span>当前角色仅可查看此工单</span>}
         </div>
-      ) : ticket?.type === 'APPROVAL' ? <div className="composer approval-composer">{closed ? '审批工单已结束' : '请在上方审批卡片选择一项；选择“其他”时需填写内容，再提交结果。'}</div> : (
+      ) : ticket?.type === 'APPROVAL' ? <div className="composer approval-composer">{closed ? '审批工单已结束' : canReply ? '请在上方审批卡片选择一项；选择“其他”时需填写内容，再提交结果。' : '当前角色仅可查看审批内容'}</div> : !canReply ? <div className="composer approval-composer">{closed ? '工单已结束' : '当前角色没有回复权限'}</div> : (
         <form className="composer" onSubmit={send}>
           <div className="composer-title"><b>回复 AI</b><span><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span></div>
           <div className="composer-editor">
@@ -2661,10 +2598,11 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
                 }
               }}
             />
-            <Button type="submit" disabled={!canReply || sending || !content.trim()}>
-              <Icon name="send" size={14} /><span>{sending ? '发送中' : '发送回复'}</span>
+            <Button type="submit" disabled={!canReply || sending || uploads.blocked || (!content.trim() && !uploads.readyIds.length)}>
+              <Icon name="send" size={14} /><span>{sending ? '发送中' : uploads.uploading ? '上传中' : '发送回复'}</span>
             </Button>
           </div>
+          {canSendFiles(account) && <AttachmentPicker uploads={uploads} disabled={sending} />}
         </form>
       )}
       {detailsOpen && ticket && (
@@ -2674,8 +2612,8 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
             <div className="context-head"><div><span>CONTEXT</span><h3>工单信息</h3></div><button type="button" onClick={() => setDetailsOpen(false)} aria-label="关闭工单信息"><Icon name="close" size={16} /></button></div>
             <div className="context-requester">
               <Avatar name={ticket.robotName ?? 'AI'} url={ticket.robotAvatarUrl} color={ticket.robotAvatarColor} />
-              <div><b>{ticket.robotName ?? 'AI'}</b><span>求助发起方</span></div>
-              <StatusBadge status={ticket.status} transferred={ticket.transferred} />
+              <div><b>{ticket.robotName ?? 'AI'}</b><span>关联 AI</span></div>
+              <StatusBadge ticket={ticket} />
             </div>
             {ticket.status === 'PROCESSING' && (
               <div className={`context-sla${remainingUrgent ? ' urgent' : ''}`}>
@@ -2690,7 +2628,9 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
               <dl>
                 <div><dt>所属项目</dt><dd title={ticket.projectName ?? '--'}>{ticket.projectName ?? '--'}</dd></div>
                 <div><dt>AI</dt><dd title={ticket.robotName ?? '--'}>{ticket.robotName ?? '--'}</dd></div>
-                <div><dt>处理客服</dt><dd>{ticket.assigneeName ?? (ticket.assigneeId === account.id ? account.displayName : '尚未分配')}</dd></div>
+                <div><dt>发起账号</dt><dd>{ticket.initiatorName || ticket.robotName}</dd></div>
+                <div><dt>接收账号</dt><dd>{ticket.targetName || '项目企业成员公共待处理'}</dd></div>
+                <div><dt>处理账号</dt><dd>{ticket.assigneeName ?? (ticket.assigneeId === account.id ? account.displayName : '尚未分配')}</dd></div>
                 <div><dt>创建时间</dt><dd>{formatTime(ticket.createdAt)}</dd></div>
                 <div><dt>更新时间</dt><dd>{formatTime(ticket.lastMessageAt)}</dd></div>
                 {ticket.closedAt && <div><dt>结束时间</dt><dd>{formatTime(ticket.closedAt)}</dd></div>}
@@ -2713,50 +2653,97 @@ function ChatPage({ ticketId, ticketSummary, account, socket, onAccept, onBack, 
         </>
       )}
       {routeAction && (
-        <Modal title={routeAction === 'transfer' ? '转交工单' : '释放工单'} onClose={() => !routing && setRouteAction(null)}>
-          <div className="modal-form">
-            {routeAction === 'transfer' ? (
-              <>
-                <p className="confirm-copy">选择同项目其他正常状态的客服，确认后工单将进入对方的待处理列表（标记为「待处理(转单)」），完整历史对话与系统流转记录将一并保留。</p>
-                {loadingAgents ? (
-                  <div className="loading compact">正在加载同项目客服…</div>
-                ) : routeAgents.length ? (
-                  <label>
-                    <span><i>*</i>目标客服</span>
-                    <SelectField
-                      value={targetAgent}
-                      onChange={setTargetAgent}
-                      options={[
-                        { value: '', label: '请选择同项目客服' },
-                        ...routeAgents.map(agent => ({ value: agent.id, label: `${agent.displayName} (${agent.username})` })),
-                      ]}
-                    />
-                  </label>
+        <Modal
+          title={routeAction === 'transfer' ? '转交工单' : '释放工单'}
+          wide={routeAction === 'transfer'}
+          className={routeAction === 'transfer' ? 'collaboration-modal' : undefined}
+          onClose={() => !routing && setRouteAction(null)}
+        >
+          {routeAction === 'transfer' ? (
+            <form
+              className="collaboration-modal-form"
+              onSubmit={event => {
+                event.preventDefault();
+                void confirmRoute();
+              }}
+            >
+              <div className="modal-scroll-body">
+                <p className="modal-subtitle">可转给同项目企业成员或 AI：转给企业成员后进入对方的「待处理(转单)」；转给 AI 后直接进入处理中，完整历史对话与流转记录均会保留。</p>
+                {transferMember && transferAi && <div className="transfer-role-section">
+                  <span className="collaboration-field-label"><i>*</i>选择转单角色</span>
+                  <div className="role-switch transfer-role-switch" role="group" aria-label="选择转单账号类型">
+                    <button
+                      type="button"
+                      className={routeRole === 'AGENT' ? 'active' : ''}
+                      aria-pressed={routeRole === 'AGENT'}
+                      disabled={routing}
+                      onClick={() => { if (routeRole !== 'AGENT') { setRouteRole('AGENT'); setRouteTarget(null); } }}
+                    >
+                      <Icon name="user" size={15} />
+                      <span>
+                        <b>企业成员</b>
+                        <small>进入对方待处理</small>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={routeRole === 'ROBOT' ? 'active' : ''}
+                      aria-pressed={routeRole === 'ROBOT'}
+                      disabled={routing}
+                      onClick={() => { if (routeRole !== 'ROBOT') { setRouteRole('ROBOT'); setRouteTarget(null); } }}
+                    >
+                      <Icon name="processing" size={15} />
+                      <span>
+                        <b>AI</b>
+                        <small>直接进入处理中</small>
+                      </span>
+                    </button>
+                  </div>
+                </div>}
+                {routeRole ? (
+                  <AccountPicker
+                    key={`${ticketId}:${routeRole}`}
+                    endpoint={`/api/tickets/${ticketId}/transfer-targets?role=${routeRole}`}
+                    label={routeRole === 'ROBOT' ? '转单接收 AI' : '转单接收企业成员'}
+                    emptyText={`当前项目暂无可转交的正常${routeRole === 'ROBOT' ? ' AI' : '企业成员'}。`}
+                    value={routeTarget}
+                    onChange={setRouteTarget}
+                    disabled={routing}
+                  />
                 ) : (
-                  <div className="inline-hint">当前项目暂无其他可转交的正常状态客服。</div>
+                  <div className="transfer-role-placeholder">
+                    <div className="transfer-role-placeholder-icon">
+                      <Icon name="accounts" size={20} />
+                    </div>
+                    <b>请先选择「企业成员」或「AI」</b>
+                    <p>选择角色后将加载同项目可转交账号列表，支持按账号、昵称和说明搜索。</p>
+                  </div>
                 )}
-              </>
-            ) : (
+              </div>
+              <div className="modal-footer">
+                <Button type="button" variant="secondary" disabled={routing} onClick={() => setRouteAction(null)}>取消</Button>
+                <Button type="submit" variant="primary" disabled={routing || !routeRole || !routeTarget}>
+                  {routing ? '处理中…' : '确认转交'}
+                </Button>
+              </div>
+            </form>
+          ) : (
+            <div className="modal-form">
               <div className="confirm-dialog-body">
                 <DangerOrbitBadge />
                 <div>
                   <strong>确定释放工单回到公共待处理池？</strong>
-                  <p className="confirm-copy">释放后工单将回到项目公共待处理列表，同项目内其他客服均可查看完整历史消息并开始处理。</p>
+                  <p className="confirm-copy">释放后工单将回到项目公共待处理列表，同项目内其他企业成员均可查看完整历史消息并开始处理。</p>
                 </div>
               </div>
-            )}
-            <div className="modal-actions">
-              <Button type="button" variant="secondary" disabled={routing} onClick={() => setRouteAction(null)}>取消</Button>
-              <Button
-                type="button"
-                variant={routeAction === 'release' ? 'outlineBlue' : 'primary'}
-                disabled={routing || (routeAction === 'transfer' && (!targetAgent || loadingAgents))}
-                onClick={() => void confirmRoute()}
-              >
-                {routing ? '处理中…' : routeAction === 'transfer' ? '确认转交' : '确认释放'}
-              </Button>
+              <div className="modal-actions">
+                <Button type="button" variant="secondary" disabled={routing} onClick={() => setRouteAction(null)}>取消</Button>
+                <Button type="button" variant="outlineBlue" disabled={routing} onClick={() => void confirmRoute()}>
+                  {routing ? '处理中…' : '确认释放'}
+                </Button>
+              </div>
             </div>
-          </div>
+          )}
         </Modal>
       )}
       {confirmClose && (
@@ -2809,7 +2796,7 @@ export default function App() {
     setAccount(null);
     window.history.replaceState({}, '', '/login');
   }
-  if (checking) return <div className="splash"><div className="brand-mark">AI</div><span>正在连接协作台…</span></div>;
+  if (checking) return <div className="splash"><div className="brand-mark"><BrandLogo size={40} /></div><span>正在连接 Blank Desk…</span></div>;
   if (!account) return <Login onLogin={completeLogin} />;
   return account.role === 'ADMIN' && !adminAgentUrl ? <AdminConsole account={account} onLogout={logout} onUpdate={setAccount} /> : <AgentApp account={account} onLogout={logout} onUpdate={setAccount} />;
 }

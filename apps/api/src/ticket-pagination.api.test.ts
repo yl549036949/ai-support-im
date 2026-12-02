@@ -2,12 +2,11 @@ import { describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
 import { seedTestData } from './test-support/fixtures.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 
 async function fixture() {
   const store = new Store(':memory:'); seedTestData(store);
-  const { app } = createApplication({ store, im: new MockImGateway() });
+  const { app } = createApplication({ store });
   const project = store.listProjects()[0]!;
   const accounts = store.listAccounts(project.id);
   const robot = accounts.find(account => account.role === 'ROBOT')!;
@@ -26,10 +25,10 @@ async function fixture() {
 describe('agent ticket pagination', () => {
   it('paginates visible tickets before returning rows, excluding other projects and transfers to other agents from totals', async () => {
     const { app, store, project, robot, agents, authorization } = await fixture();
-    const hidden = store.createTicket({ projectId: project.id, robotId: robot.id, title: '其他客服专属', content: '不可见' }).ticket;
-    store.acceptTicket(hidden.id, agents[0]!.id, 'hidden-group'); store.routeTicket(hidden.id, agents[0]!, agents[1]!);
+    const hidden = store.createTicket({ projectId: project.id, robotId: robot.id, title: '其他成员专属', content: '不可见' }).ticket;
+    store.acceptTicket(hidden.id, agents[0]!.id); store.routeTicket(hidden.id, agents[0]!, agents[1]!);
     const mine = store.createTicket({ projectId: project.id, robotId: robot.id, title: '转给我的', content: '可见' }).ticket;
-    store.acceptTicket(mine.id, agents[1]!.id, 'my-group'); store.routeTicket(mine.id, agents[1]!, agents[0]!);
+    store.acceptTicket(mine.id, agents[1]!.id); store.routeTicket(mine.id, agents[1]!, agents[0]!);
     const other = store.createProject({ name: '隔离项目', idleTimeoutMinutes: 20 });
     const otherRobot = store.createAccount({ projectId: other.id, role: 'ROBOT', username: 'isolated-robot', displayName: '隔离 AI' }).account;
     store.createTicket({ projectId: other.id, robotId: otherRobot.id, title: '跨项目', content: '不可见' });
@@ -71,11 +70,11 @@ describe('agent ticket pagination', () => {
 
   it('combines scope and closed-status filters with the same visibility rules for counts and pages', async () => {
     const { app, store, agents, tickets, authorization } = await fixture();
-    store.acceptTicket(tickets[0]!.id, agents[0]!.id, 'processing');
-    store.acceptTicket(tickets[1]!.id, agents[0]!.id, 'manual'); store.closeTicket(tickets[1]!.id, 'CLOSED_MANUAL', '测试关闭', agents[0]!.id);
-    store.acceptTicket(tickets[2]!.id, agents[0]!.id, 'timeout');
+    store.acceptTicket(tickets[0]!.id, agents[0]!.id);
+    store.acceptTicket(tickets[1]!.id, agents[0]!.id); store.closeTicket(tickets[1]!.id, 'CLOSED_MANUAL', '测试关闭', agents[0]!.id);
+    store.acceptTicket(tickets[2]!.id, agents[0]!.id);
     store.db.prepare('UPDATE tickets SET expires_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', tickets[2]!.id); store.closeExpiredTickets();
-    store.acceptTicket(tickets[3]!.id, agents[1]!.id, 'not-mine');
+    store.acceptTicket(tickets[3]!.id, agents[1]!.id);
     const all = await request(app).get('/api/tickets?scope=all&pageSize=50').set('Authorization', authorization).expect(200);
     expect(all.body.pagination.total).toBe(22);
     expect(all.body.tickets.some((ticket: { id: string }) => ticket.id === tickets[3]!.id)).toBe(false);

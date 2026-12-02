@@ -8,6 +8,5 @@ const port = Number(process.env.PORT ?? 4000);
 const { httpServer } = createApplication();
 
 httpServer.listen(port, () => {
-  console.log(`AI Support API listening on http://localhost:${port}`);
-  console.log(`IM mode: ${process.env.IM_MODE ?? 'mock'}`);
+  console.log(`Blank Desk API listening on http://localhost:${port}`);
 });

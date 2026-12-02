@@ -1,5 +1,12 @@
 {
-  "name": "ai-support-im",
+  "name": "blank-desk",
+  "description": "Blank Desk · AI 与企业协同工作台",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yl549036949/blank-desk.git"
+  },
+  "homepage": "https://github.com/yl549036949/blank-desk#readme",
+  "bugs": "https://github.com/yl549036949/blank-desk/issues",
   "version": "1.0.0",
   "private": true,
   "license": "MIT",
@@ -8,7 +15,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter @ai-support/api --filter @ai-support/web dev",
+    "dev": "pnpm --parallel --filter @blank-desk/api --filter @blank-desk/web dev",
     "build": "pnpm -r build",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck"

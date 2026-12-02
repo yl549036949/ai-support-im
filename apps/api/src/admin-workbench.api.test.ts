@@ -3,7 +3,6 @@ import request from 'supertest';
 import { io as connect, type Socket } from 'socket.io-client';
 import { Store } from './db.js';
 import { createApplication } from './server.js';
-import { MockImGateway } from './openim.js';
 import type { Ticket } from './types.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -12,13 +11,13 @@ afterEach(async () => { await Promise.all(cleanups.splice(0).map(cleanup => clea
 function fixture() {
   const store = new Store(':memory:');
   store.initializeAdministrator({ username: 'test-admin', password: 'admin-password' });
-  const application = createApplication({ store, im: new MockImGateway() });
+  const application = createApplication({ store });
   cleanups.push(() => new Promise<void>(resolve => application.io.close(() => resolve())));
   const admin = store.getAccountByUsername('test-admin')!;
   const adminToken = store.createSession(admin.id).token;
   const projects = ['项目一', '项目二'].map(name => store.createProject({ name, idleTimeoutMinutes: 20 }));
   const robots = projects.map((project, index) => store.createAccount({ projectId: project.id, username: `ai-${index}`, displayName: `AI ${index}`, role: 'ROBOT' }));
-  const agents = projects.map((project, index) => store.createAccount({ projectId: project.id, username: `agent-${index}`, displayName: `客服 ${index}`, role: 'AGENT', password: 'agent-password' }).account);
+  const agents = projects.map((project, index) => store.createAccount({ projectId: project.id, username: `agent-${index}`, displayName: `成员 ${index}`, role: 'AGENT', password: 'agent-password' }).account);
   const agentTokens = agents.map(agent => store.createSession(agent.id).token);
   const create = (index = 0, type: 'CHAT' | 'APPROVAL' = 'CHAT') => store.createTicket({ projectId: projects[index]!.id,
     robotId: robots[index]!.account.id, title: `${type} 工单`, content: '请人工确认', type, ...(type === 'APPROVAL' ? { options: ['允许', '拒绝'] } : {}) }).ticket;
@@ -29,7 +28,7 @@ describe('administrator support workbench', () => {
   it('lists available tickets across projects, scopes by project, and keeps ordinary agents within their project', async () => {
     const { app, admin, authorization, projects, agents, agentTokens, create, store } = fixture();
     const first = create(0); const second = create(1);
-    const taken = create(0); store.acceptTicket(taken.id, agents[0]!.id, 'taken');
+    const taken = create(0); store.acceptTicket(taken.id, agents[0]!.id);
     const all = await request(app).get('/api/tickets?scope=all&pageSize=1').set('Authorization', authorization).expect(200);
     expect(all.body.pagination.total).toBe(2); expect(all.body.tickets).toHaveLength(1);
     const filtered = await request(app).get(`/api/tickets?projectId=${projects[1]!.id}`).set('Authorization', authorization).expect(200);
@@ -92,7 +91,7 @@ describe('administrator support workbench', () => {
   it('does not let administrators overwrite another operator or claim tickets targeted to someone else', async () => {
     const { app, store, authorization, agents, create } = fixture();
     for (const type of ['CHAT', 'APPROVAL'] as const) {
-      const ticket = create(0, type); store.acceptTicket(ticket.id, agents[0]!.id, `group-${type}`);
+      const ticket = create(0, type); store.acceptTicket(ticket.id, agents[0]!.id);
       for (const [action, body] of [['messages', { content: '不能代回复' }], ['close', {}], ['release', {}], ['transfer', { agentId: agents[0]!.id }], ['decision', { option: '允许' }]] as const) {
         const response = await request(app).post(`/api/tickets/${ticket.id}/${action}`).set('Authorization', authorization).send(body);
         expect([403, 409]).toContain(response.status);

@@ -1,6 +1,7 @@
 {
-  "name": "AI协作台",
-  "short_name": "AI协作台",
+  "name": "Blank Desk · AI 与企业协同工作台",
+  "description": "面向 AI Agent 的项目制人机协同工作台",
+  "short_name": "Blank Desk",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f3f4f6",

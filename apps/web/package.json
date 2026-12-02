@@ -1,5 +1,6 @@
 {
-  "name": "@ai-support/web",
+  "name": "@blank-desk/web",
+  "description": "Blank Desk · AI 与企业协同工作台",
   "version": "1.0.0",
   "private": true,
   "type": "module",

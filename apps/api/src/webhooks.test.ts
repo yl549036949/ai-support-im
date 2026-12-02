@@ -37,7 +37,7 @@ describe('webhook delivery', () => {
       timeoutSeconds: 5, maxRetries: 3,
     });
     const { ticket } = store.createTicket({ projectId: project.id, robotId: robot.id, title: 'Blocked', content: 'Help' });
-    store.acceptTicket(ticket.id, agent.id, `ticket_${ticket.id}`);
+    store.acceptTicket(ticket.id, agent.id);
     store.addMessage({ ticketId: ticket.id, senderId: agent.id, senderType: 'AGENT', senderName: agent.displayName, content: 'Continue now' });
 
     const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response('accepted', { status: 200 }));

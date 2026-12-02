@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 
 afterEach(() => vi.unstubAllEnvs());
@@ -16,14 +15,14 @@ describe('clean installation and administrator initialization', () => {
     vi.stubEnv('INITIAL_ADMIN_USERNAME', 'deployment-owner');
     vi.stubEnv('INITIAL_ADMIN_PASSWORD', 'owner-specific-password');
     const store = new Store(':memory:');
-    const { app } = createApplication({ store, im: new MockImGateway() });
+    const { app } = createApplication({ store });
     const accounts = store.db.prepare('SELECT username, role, project_id FROM accounts').all();
     expect(accounts).toEqual([{ username: 'deployment-owner', role: 'ADMIN', project_id: null }]);
     for (const table of ['projects', 'tickets', 'messages', 'project_access_keys', 'project_webhooks', 'outbox_events', 'webhook_deliveries', 'sessions']) {
       expect(store.db.prepare(`SELECT COUNT(*) count FROM ${table}`).get()?.count).toBe(0);
     }
     expect(store.robotByApiKey('demo-ai-key')).toBeNull();
-    for (const username of ['admin', 'kefu1', 'kefu2', 'demo-bot']) expect(store.getAccountByUsername(username)).toBeNull();
+    for (const username of ['admin', 'member1', 'member2', 'demo-bot']) expect(store.getAccountByUsername(username)).toBeNull();
     await request(app).post('/api/auth/login').send({ username: 'admin', password: 'admin123' }).expect(401);
     const login = await request(app).post('/api/auth/login')
       .send({ username: 'deployment-owner', password: 'owner-specific-password' }).expect(200);
@@ -35,7 +34,7 @@ describe('clean installation and administrator initialization', () => {
       .send({ name: '客户自己的项目' }).expect(201);
     const projectId = String(project.body.project.id);
     await request(app).post(`/api/projects/${projectId}/accounts`).set('Authorization', authorization)
-      .send({ username: 'customer-agent', displayName: '客户客服', role: 'AGENT', password: 'customer-password' }).expect(201);
+      .send({ username: 'customer-agent', displayName: '客户成员', role: 'AGENT', password: 'customer-password' }).expect(201);
     const robot = await request(app).post(`/api/projects/${projectId}/accounts`).set('Authorization', authorization)
       .send({ username: 'customer-ai', displayName: '客户 AI', role: 'ROBOT' }).expect(201);
     expect(robot.body.apiKey).toMatch(/^ai_/);
@@ -68,13 +67,13 @@ describe('clean installation and administrator initialization', () => {
     vi.stubEnv('INITIAL_ADMIN_USERNAME', ''); vi.stubEnv('INITIAL_ADMIN_PASSWORD', '');
     const store = new Store(':memory:');
     try {
-      expect(() => createApplication({ store, im: new MockImGateway() })).toThrow(/首次启动.*INITIAL_ADMIN_USERNAME.*INITIAL_ADMIN_PASSWORD/);
+      expect(() => createApplication({ store })).toThrow(/首次启动.*INITIAL_ADMIN_USERNAME.*INITIAL_ADMIN_PASSWORD/);
       expect(store.db.prepare('SELECT COUNT(*) count FROM accounts').get()?.count).toBe(0);
     } finally { store.db.close(); }
   });
 
   it('preserves administrator credentials, sessions and business data across database reopen and config changes', () => {
-    const directory = mkdtempSync(join(tmpdir(), 'im-initialization-'));
+    const directory = mkdtempSync(join(tmpdir(), 'blank-desk-initialization-'));
     const path = join(directory, 'installation.sqlite');
     const first = new Store(path);
     let reopened: Store | undefined;
@@ -83,7 +82,7 @@ describe('clean installation and administrator initialization', () => {
       const admin = first.getAccountByUsername('original-owner')!;
       const session = first.createSession(admin.id);
       const project = first.createProject({ name: '已有客户项目', idleTimeoutMinutes: 10 });
-      const agent = first.createAccount({ projectId: project.id, username: 'existing-agent', displayName: '已有客服', role: 'AGENT', password: 'existing-password' }).account;
+      const agent = first.createAccount({ projectId: project.id, username: 'existing-agent', displayName: '已有成员', role: 'AGENT', password: 'existing-password' }).account;
       const robot = first.createAccount({ projectId: project.id, username: 'existing-ai', displayName: '已有 AI', role: 'ROBOT' });
       const ticket = first.createTicket({ projectId: project.id, robotId: robot.account.id, title: '已有工单', content: '保留的消息' }).ticket;
       first.updateProfile(admin.id, { displayName: '已配置管理员' });
@@ -110,7 +109,7 @@ describe('clean installation and administrator initialization', () => {
     const store = new Store(':memory:');
     try {
       const project = store.createProject({ name: '已有业务项目', idleTimeoutMinutes: 20 });
-      const agent = store.createAccount({ projectId: project.id, username: 'same-username', displayName: '已有客服', role: 'AGENT', password: 'agent-password' }).account;
+      const agent = store.createAccount({ projectId: project.id, username: 'same-username', displayName: '已有成员', role: 'AGENT', password: 'agent-password' }).account;
       expect(() => store.initializeAdministrator({ username: agent.username, password: 'owner-password' })).toThrow(/已被现有账号使用/);
       expect(store.getAccount(agent.id)).toEqual(agent);
       expect(store.verifyPasswordForAccount(agent.id, 'agent-password')).toBe(true);

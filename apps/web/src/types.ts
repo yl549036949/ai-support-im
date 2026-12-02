@@ -2,11 +2,24 @@ export type Role = 'ADMIN' | 'ROBOT' | 'AGENT';
 export type TicketStatus = 'WAITING' | 'PROCESSING' | 'CLOSED_MANUAL' | 'CLOSED_TIMEOUT';
 
 export interface Account {
+  roleType?: 'MEMBER' | 'AI' | 'ADMIN'; roleId?: string | null; roleInfo?: { id: string; name: string; roleType: 'MEMBER' | 'AI'; description: string } | null;
+  permissions?: string[]; capabilities?: { receiveChat: boolean; receiveApproval: boolean };
+  description: string;
   avatarUrl: string | null; avatarColor: string; totpEnabled: boolean;
   id: string; projectId: string | null; username: string; displayName: string;
-  role: Role; openimUserId: string; status: string; createdAt: string;
+  role: Role; status: string; createdAt: string;
 }
-export type AccountProfile = Pick<Account, 'id' | 'projectId' | 'displayName' | 'avatarUrl' | 'avatarColor'>;
+export type AccountProfile = Pick<Account, 'id' | 'projectId' | 'displayName' | 'avatarUrl' | 'avatarColor'> & { description?: string };
+export type DirectoryAccount = Pick<Account, 'id' | 'username' | 'displayName' | 'description' | 'role' | 'avatarUrl' | 'avatarColor' | 'roleType' | 'roleId' | 'roleInfo' | 'capabilities'>;
+export interface PermissionRole {
+  id: string; name: string; roleType: 'MEMBER' | 'AI'; description: string; permissions: string[];
+  isDefault: boolean; accountCount: number; createdAt: string;
+}
+export interface PermissionDefinition { key: string; label: string; roleType: 'MEMBER' | 'AI' }
+export interface AccountDirectoryPage {
+  accounts: DirectoryAccount[];
+  pagination: { page: number; pageSize: number; total: number; totalPages: number };
+}
 export interface Project {
   waitingTimeoutMinutes: number; maxOpenTicketsPerAi: number;
   id: string; name: string; idleTimeoutMinutes: number; status: string; createdAt: string;
@@ -16,21 +29,27 @@ export interface ProjectAccessKey {
   lastUsedAt: string | null; createdAt: string;
 }
 export interface Ticket {
+  initiatorId: string; targetAccountId: string | null;
+  initiatorName?: string; initiatorRole?: Role; targetName?: string | null; targetRole?: Role | null;
   idleTimeoutMinutes?: number;
   type: 'CHAT' | 'APPROVAL'; options: string[];
   decision: { option: string | null; input: string; agentId: string; decidedAt: string } | null;
   transferred: boolean; waitingExpiresAt: string | null;
   robotAvatarUrl?: string | null; robotAvatarColor?: string;
   id: string; projectId: string; robotId: string; assigneeId: string | null; title: string;
-  status: TicketStatus; openimGroupId: string | null; lastMessageAt: string; expiresAt: string | null;
+  status: TicketStatus; lastMessageAt: string; expiresAt: string | null;
   acceptedAt: string | null; closedAt: string | null; closeReason: string | null; createdAt: string;
   projectName?: string; robotName?: string; assigneeName?: string | null; lastMessage?: string | null;
 }
 export interface Message {
+  attachments?: FileAttachment[];
   senderAvatarUrl?: string | null; senderAvatarColor?: string;
   id: string; ticketId: string; senderId: string; senderType: 'ROBOT' | 'AGENT' | 'SYSTEM';
   senderName: string; content: string; createdAt: string;
 }
+
+export interface FileAttachment { id: string; name: string; size: number; mimeType: string; extension: string; sha256: string; downloadPath: string }
+export interface FilePolicy { maxFileSizeMb: number; maxFilesPerMessage: number; allowedExtensions: string[]; formats: { extension: string; label: string; mimeType: string }[] }
 
 export interface TicketPage {
   tickets: Ticket[];

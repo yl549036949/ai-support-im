@@ -1,10 +1,18 @@
 import type { Account } from './types';
 
-const TOKEN_KEY = 'ai-support-token';
+const TOKEN_KEY = 'blank-desk-token';
+// Preserve valid browser sessions when upgrading an existing installation.
+const LEGACY_TOKEN_KEY = 'ai-support-token';
 export const auth = {
-  token: () => localStorage.getItem(TOKEN_KEY),
-  save: (token: string) => localStorage.setItem(TOKEN_KEY, token),
-  clear: () => localStorage.removeItem(TOKEN_KEY),
+  token: () => {
+    const current = localStorage.getItem(TOKEN_KEY);
+    if (current) return current;
+    const previous = localStorage.getItem(LEGACY_TOKEN_KEY);
+    if (previous) { localStorage.setItem(TOKEN_KEY, previous); localStorage.removeItem(LEGACY_TOKEN_KEY); }
+    return previous;
+  },
+  save: (token: string) => { localStorage.setItem(TOKEN_KEY, token); localStorage.removeItem(LEGACY_TOKEN_KEY); },
+  clear: () => { localStorage.removeItem(TOKEN_KEY); localStorage.removeItem(LEGACY_TOKEN_KEY); },
 };
 
 export class ApiError extends Error {

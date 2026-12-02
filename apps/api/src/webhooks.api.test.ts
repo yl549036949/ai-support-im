@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
 import { seedTestData } from './test-support/fixtures.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 import { WebhookDispatcher } from './webhooks.js';
 
@@ -13,7 +12,7 @@ describe('webhook management API', () => {
     const project = store.listProjects()[0]!;
     const fetchMock = vi.fn(async () => new Response('{"received":true}', { status: 200 })) as unknown as typeof fetch;
     const application = createApplication({
-      store, im: new MockImGateway(), webhookDispatcher: new WebhookDispatcher(store, fetchMock),
+      store, webhookDispatcher: new WebhookDispatcher(store, fetchMock),
     });
     const login = await request(application.app).post('/api/auth/login').send({ username: 'admin', password: 'admin123' });
     const authorization = `Bearer ${String(login.body.token)}`;

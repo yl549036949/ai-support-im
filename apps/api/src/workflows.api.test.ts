@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
 import { seedTestData } from './test-support/fixtures.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 import { totpCode } from './totp.js';
 
@@ -10,7 +9,7 @@ afterEach(() => vi.restoreAllMocks());
 
 async function fixture() {
   const store = new Store(':memory:'); seedTestData(store);
-  const application = createApplication({ store, im: new MockImGateway() });
+  const application = createApplication({ store });
   const project = store.listProjects()[0]!;
   const accounts = store.listAccounts(project.id);
   const robot = accounts.find(account => account.role === 'ROBOT')!;
@@ -36,7 +35,7 @@ describe('project rules and approval tickets', () => {
     expect(results.map(result => result.status).sort()).toEqual([201, 409]);
     expect(results.find(result => result.status === 409)?.body.code).toBe('AI_TICKET_LIMIT');
     const ticketId = String(results.find(result => result.status === 201)!.body.ticket.id);
-    store.acceptTicket(ticketId, agents[0]!.id, 'group');
+    store.acceptTicket(ticketId, agents[0]!.id);
     await request(app).post(`/api/ai/projects/${project.id}/tickets`).set('x-api-key', 'demo-ai-key').send({ title: '仍超限', content: '处理中也计入' }).expect(409);
     await request(app).post(`/api/ai/tickets/${ticketId}/close`).set('x-api-key', 'demo-ai-key').send({ message: '已解决' }).expect(200);
     await request(app).post(`/api/ai/projects/${project.id}/tickets`).set('x-api-key', 'demo-ai-key').send({ title: '新工单', content: '已释放额度' }).expect(201);
@@ -47,9 +46,9 @@ describe('project rules and approval tickets', () => {
     store.updateProject(project.id, { waitingTimeoutMinutes: 1, maxOpenTicketsPerAi: 2 });
     const first = store.createTicket({ projectId: project.id, robotId: robot.id, title: '待处理', content: '等待' }).ticket;
     const second = store.createTicket({ projectId: project.id, robotId: robot.id, title: '处理中', content: '继续' }).ticket;
-    store.acceptTicket(second.id, agents[0]!.id, 'group');
+    store.acceptTicket(second.id, agents[0]!.id);
     store.db.prepare('UPDATE tickets SET waiting_expires_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', first.id);
-    expect(store.acceptTicket(first.id, agents[0]!.id, 'group')).toBeNull();
+    expect(store.acceptTicket(first.id, agents[0]!.id)).toBeNull();
     expect(store.closeExpiredTickets()).toEqual([expect.objectContaining({ id: first.id, closeReason: '待处理超时自动结束' })]);
     expect(store.getTicket(second.id)?.status).toBe('PROCESSING');
     expect(store.createTicket({ projectId: project.id, robotId: robot.id, title: '额度已恢复', content: '继续' }).ticket.status).toBe('WAITING');
@@ -116,19 +115,19 @@ describe('project rules and approval tickets', () => {
 describe('transfer and release', () => {
   it('restricts transferred work to its target and preserves all history after release and reassignment', async () => {
     const { app, store, project, robot, agents, agentAuth } = await fixture();
-    const third = store.createAccount({ projectId: project.id, role: 'AGENT', username: 'third-agent', displayName: '第三客服', password: '123456' }).account;
+    const third = store.createAccount({ projectId: project.id, role: 'AGENT', username: 'third-agent', displayName: '第三成员', password: '123456' }).account;
     const created = store.createTicket({ projectId: project.id, robotId: robot.id, title: '流转', content: '原始问题' });
     const path = `/api/tickets/${created.ticket.id}`;
     await request(app).post(`${path}/accept`).set('Authorization', agentAuth[0]!).expect(200);
     await request(app).post(`${path}/messages`).set('Authorization', agentAuth[0]!).send({ content: '已完成初步排查' }).expect(201);
     const otherProject = store.createProject({ name: '其他项目', idleTimeoutMinutes: 20 });
-    const outsider = store.createAccount({ projectId: otherProject.id, role: 'AGENT', username: 'outsider-agent', displayName: '其他客服', password: '123456' }).account;
+    const outsider = store.createAccount({ projectId: otherProject.id, role: 'AGENT', username: 'outsider-agent', displayName: '其他成员', password: '123456' }).account;
     for (const agentId of [agents[0]!.id, outsider.id]) {
       await request(app).post(`${path}/transfer`).set('Authorization', agentAuth[0]!).send({ agentId }).expect(400);
     }
     await request(app).post(`${path}/transfer`).set('Authorization', agentAuth[0]!).send({ agentId: agents[1]!.id }).expect(200);
     expect(store.getTicket(created.ticket.id)).toMatchObject({ status: 'WAITING', transferred: true, assigneeId: agents[1]!.id });
-    expect(store.acceptTicket(created.ticket.id, third.id, 'group')).toBeNull();
+    expect(store.acceptTicket(created.ticket.id, third.id)).toBeNull();
     const formerList = await request(app).get('/api/tickets?scope=waiting').set('Authorization', agentAuth[0]!).expect(200);
     expect(formerList.body.tickets).toHaveLength(0);
     await request(app).get(path).set('Authorization', agentAuth[0]!).expect(403);
@@ -195,8 +194,8 @@ describe('account settings and TOTP', () => {
     const avatarUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cL1sAAAAASUVORK5CYII=';
     const originalOther = store.getAccount(agents[1]!.id);
     const updated = await request(app).patch('/api/account/settings').set('Authorization', agentAuth[0]!)
-      .send({ displayName: '客服新昵称', avatarUrl }).expect(200);
-    expect(updated.body.account).toMatchObject({ id: agents[0]!.id, username: agents[0]!.username, displayName: '客服新昵称', avatarUrl, avatarColor: agents[0]!.avatarColor });
+      .send({ displayName: '成员新昵称', avatarUrl }).expect(200);
+    expect(updated.body.account).toMatchObject({ id: agents[0]!.id, username: agents[0]!.username, displayName: '成员新昵称', avatarUrl, avatarColor: agents[0]!.avatarColor });
     const renamed = await request(app).patch('/api/account/settings').set('Authorization', agentAuth[0]!).send({ displayName: '只修改昵称' }).expect(200);
     expect(renamed.body.account.avatarUrl).toBe(avatarUrl);
     const me = await request(app).get('/api/auth/me').set('Authorization', agentAuth[0]!).expect(200);
@@ -228,7 +227,7 @@ describe('account settings and TOTP', () => {
     const binding = await request(app).post('/api/account/totp/bind').set('Authorization', agentAuth[0]!).send({ code: totpCode(secret) }).expect(200);
     const token = `Bearer ${String(binding.body.token)}`;
     expect(JSON.stringify(binding.body.account)).not.toContain(secret);
-    await request(app).patch('/api/account/settings').set('Authorization', token).send({ avatarUrl: null, displayName: '已绑定验证码客服' }).expect(200);
+    await request(app).patch('/api/account/settings').set('Authorization', token).send({ avatarUrl: null, displayName: '已绑定验证码成员' }).expect(200);
     await request(app).patch('/api/account/settings').set('Authorization', token).send({ currentPassword: '123456', password: 'new-password' }).expect(403);
     const login = await request(app).post('/api/auth/login').send({ username: agents[0]!.username, password: '123456' }).expect(200);
     const invalidCode = totpCode(secret) === '000000' ? '111111' : '000000';

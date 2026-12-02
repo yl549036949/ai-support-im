@@ -19,8 +19,8 @@ describe('ticket lifecycle', () => {
       projectId: project.id, robotId: robot.id, title: 'Need approval', content: 'Can I deploy?',
     });
 
-    const first = store.acceptTicket(ticket.id, agents[0]!.id, `ticket_${ticket.id}`);
-    const second = store.acceptTicket(ticket.id, agents[1]!.id, `ticket_${ticket.id}`);
+    const first = store.acceptTicket(ticket.id, agents[0]!.id);
+    const second = store.acceptTicket(ticket.id, agents[1]!.id);
 
     expect(first?.status).toBe('PROCESSING');
     expect(first?.assigneeId).toBe(agents[0]!.id);
@@ -32,7 +32,7 @@ describe('ticket lifecycle', () => {
     const { ticket } = store.createTicket({
       projectId: project.id, robotId: robot.id, title: 'Blocked', content: 'Need a human',
     });
-    const accepted = store.acceptTicket(ticket.id, agents[0]!.id, `ticket_${ticket.id}`)!;
+    const accepted = store.acceptTicket(ticket.id, agents[0]!.id)!;
     const oldExpiry = accepted.expiresAt;
     const message = store.addMessage({
       ticketId: ticket.id, senderId: agents[0]!.id, senderType: 'AGENT', senderName: agents[0]!.displayName, content: 'I am checking it.',
@@ -48,7 +48,7 @@ describe('ticket lifecycle', () => {
     const { ticket } = store.createTicket({
       projectId: project.id, robotId: robot.id, title: 'Timeout test', content: 'Hello?',
     });
-    store.acceptTicket(ticket.id, agents[0]!.id, `ticket_${ticket.id}`);
+    store.acceptTicket(ticket.id, agents[0]!.id);
     store.db.prepare(`UPDATE tickets SET expires_at = ? WHERE id = ?`).run(new Date(Date.now() - 1000).toISOString(), ticket.id);
 
     const closed = store.closeExpiredTickets();

@@ -128,6 +128,10 @@ export class WebhookDispatcher {
 
   private async deliverContext(delivery: WebhookDeliveryContext) {
     const event = delivery.event;
+    if (delivery.webhook.robotId && !this.store.aiWebhookAllowed(delivery.webhook.robotId, event.ticketId)) {
+      return this.store.completeWebhookDelivery({ id: delivery.id, status: 'FAILED', attemptCount: delivery.attemptCount,
+        nextAttemptAt: new Date().toISOString(), responseStatus: null, responseBodyPreview: null, lastError: 'AI 当前没有此工单的读取权限，已停止投递' });
+    }
     const body = JSON.stringify({
       eventId: event.id,
       eventType: event.eventType,
@@ -147,7 +151,7 @@ export class WebhookDispatcher {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          'User-Agent': 'AI-Support-Webhook/1.0',
+          'User-Agent': 'Blank-Desk-Webhook/1.0.0',
           'X-Webhook-Event': event.eventType,
           'X-Webhook-Id': event.id,
           'X-Webhook-Timestamp': timestamp,

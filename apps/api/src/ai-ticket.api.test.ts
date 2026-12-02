@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
 import { seedTestData } from './test-support/fixtures.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 
 function fixture() {
@@ -12,7 +11,7 @@ function fixture() {
   const accounts = store.listAccounts(project.id);
   const robot = accounts.find(account => account.role === 'ROBOT')!;
   const agent = accounts.find(account => account.role === 'AGENT')!;
-  const application = createApplication({ store, im: new MockImGateway() });
+  const application = createApplication({ store });
   return { application, store, project, robot, agent };
 }
 
@@ -53,7 +52,7 @@ describe('AI ticket API', () => {
     const { ticket } = store.createTicket({
       projectId: project.id, robotId: robot.id, title: 'Need help', content: 'Please investigate',
     });
-    store.acceptTicket(ticket.id, agent.id, `ticket_${ticket.id}`);
+    store.acceptTicket(ticket.id, agent.id);
 
     await request(application.app)
       .post(`/api/ai/tickets/${ticket.id}/close`)
@@ -66,13 +65,13 @@ describe('AI ticket API', () => {
     const closed = await request(application.app)
       .post(`/api/ai/tickets/${ticket.id}/close`)
       .set('x-api-key', 'demo-ai-key')
-      .send({ message: '已按客服建议完成配置并验证通过，问题已经解决。' })
+      .send({ message: '已按成员建议完成配置并验证通过，问题已经解决。' })
       .expect(200);
 
     expect(closed.body.ticket).toMatchObject({ status: 'CLOSED_MANUAL', assigneeId: agent.id });
-    expect(closed.body.ticket.closeReason).toBe('AI 主动结束：已按客服建议完成配置并验证通过，问题已经解决。');
+    expect(closed.body.ticket.closeReason).toBe('AI 主动结束：已按成员建议完成配置并验证通过，问题已经解决。');
     expect(store.listMessages(ticket.id).at(-1)).toMatchObject({
-      senderType: 'ROBOT', content: '已按客服建议完成配置并验证通过，问题已经解决。',
+      senderType: 'ROBOT', content: '已按成员建议完成配置并验证通过，问题已经解决。',
     });
   });
 

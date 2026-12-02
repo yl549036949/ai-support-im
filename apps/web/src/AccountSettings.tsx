@@ -343,6 +343,7 @@ function ButtonFallback({
 export function AccountSettings({ account, onUpdate }: { account: Account; onUpdate: (account: Account) => void }) {
   const [editing, setEditing] = useState(false);
   const [displayName, setDisplayName] = useState(account.displayName);
+  const [description, setDescription] = useState(account.description ?? '');
   const [avatarUrl, setAvatarUrl] = useState<string | null>(account.avatarUrl);
   const [avatarDirty, setAvatarDirty] = useState(false);
   const [avatarReading, setAvatarReading] = useState(false);
@@ -357,13 +358,15 @@ export function AccountSettings({ account, onUpdate }: { account: Account; onUpd
   useEffect(() => {
     if (!editing) {
       setDisplayName(account.displayName);
+      setDescription(account.description ?? '');
       setAvatarUrl(account.avatarUrl);
       setAvatarDirty(false);
     }
-  }, [account.displayName, account.avatarUrl, editing]);
+  }, [account.displayName, account.description, account.avatarUrl, editing]);
 
   function enterEdit() {
     setDisplayName(account.displayName);
+    setDescription(account.description ?? '');
     setAvatarUrl(account.avatarUrl);
     setAvatarDirty(false);
     setNewPassword('');
@@ -376,6 +379,7 @@ export function AccountSettings({ account, onUpdate }: { account: Account; onUpd
 
   function cancelEdit() {
     setDisplayName(account.displayName);
+    setDescription(account.description ?? '');
     setAvatarUrl(account.avatarUrl);
     setAvatarDirty(false);
     setNewPassword('');
@@ -408,6 +412,7 @@ export function AccountSettings({ account, onUpdate }: { account: Account; onUpd
     try {
       const payload: {
         displayName: string;
+        description?: string;
         avatarUrl?: string | null;
         password?: string;
         currentPassword?: string;
@@ -415,6 +420,7 @@ export function AccountSettings({ account, onUpdate }: { account: Account; onUpd
       } = {
         displayName: trimmedName,
       };
+      if (description.trim() !== (account.description ?? '')) payload.description = description.trim();
       if (avatarDirty) payload.avatarUrl = avatarUrl;
       if (newPassword) {
         payload.password = newPassword;
@@ -460,7 +466,7 @@ export function AccountSettings({ account, onUpdate }: { account: Account; onUpd
           <dl className="settings-readonly-grid">
             <div>
               <dt>账号角色</dt>
-              <dd>{account.role === 'ADMIN' ? '系统管理员' : '客服账号'}</dd>
+              <dd>{account.role === 'ADMIN' ? '系统管理员' : '企业成员'}</dd>
             </div>
             <div>
               <dt>昵称 / 展示名称</dt>
@@ -477,6 +483,7 @@ export function AccountSettings({ account, onUpdate }: { account: Account; onUpd
               <dt>密码状态</dt>
               <dd>已设置<span className="settings-muted-tag">点击「编辑」可修改</span></dd>
             </div>
+            <div><dt>账号说明</dt><dd>{account.description || '未填写'}</dd></div>
           </dl>
         ) : (
           <form className="modal-form horizontal-form settings-edit-form" onSubmit={save}>
@@ -501,6 +508,7 @@ export function AccountSettings({ account, onUpdate }: { account: Account; onUpd
                 required
               />
             </label>
+            <label><span>说明（非必填）</span><textarea value={description} onChange={event => setDescription(event.target.value)} maxLength={1000} rows={3} disabled={saving} placeholder="账号的职责、擅长事项或适用场景" /></label>
             <label>
               <span>登录账号</span>
               <div className="readonly-value account-readonly">

@@ -1,4 +1,12 @@
 export type Role = 'ADMIN' | 'ROBOT' | 'AGENT';
+export interface PermissionRole {
+  id: string; name: string; roleType: 'MEMBER' | 'AI'; description: string; permissions: string[];
+  isDefault: boolean; accountCount: number; createdAt: string;
+}
+export interface AccountIdentity {
+  id: string; username: string; displayName: string; description: string; roleType: 'MEMBER' | 'AI' | 'ADMIN';
+  roleId: string | null; roleInfo: Pick<PermissionRole, 'id' | 'name' | 'roleType' | 'description'> | null;
+}
 
 export type TicketStatus =
   | 'WAITING'
@@ -29,6 +37,9 @@ export interface ProjectAccessKey {
 }
 
 export interface Account {
+  roleType?: 'MEMBER' | 'AI' | 'ADMIN'; roleId?: string | null; roleInfo?: AccountIdentity['roleInfo'];
+  permissions?: string[]; capabilities?: { receiveChat: boolean; receiveApproval: boolean };
+  description: string;
   avatarUrl: string | null;
   avatarColor: string;
   totpEnabled: boolean;
@@ -37,12 +48,15 @@ export interface Account {
   username: string;
   displayName: string;
   role: Role;
-  openimUserId: string;
   status: 'ACTIVE' | 'DISABLED';
   createdAt: string;
 }
 
 export interface Ticket {
+  initiator?: AccountIdentity | null; target?: AccountIdentity | null; assignee?: AccountIdentity | null;
+  decisionActor?: AccountIdentity | null;
+  initiatorId: string;
+  targetAccountId: string | null;
   idleTimeoutMinutes?: number;
   type: 'CHAT' | 'APPROVAL';
   options: string[];
@@ -55,7 +69,6 @@ export interface Ticket {
   assigneeId: string | null;
   title: string;
   status: TicketStatus;
-  openimGroupId: string | null;
   lastMessageAt: string;
   expiresAt: string | null;
   acceptedAt: string | null;
@@ -64,7 +77,12 @@ export interface Ticket {
   createdAt: string;
 }
 
+export interface FileAttachment {
+  id: string; name: string; size: number; mimeType: string; extension: string; sha256: string; downloadPath: string;
+}
 export interface Message {
+  attachments: FileAttachment[];
+  sender?: AccountIdentity | null;
   senderAvatarUrl?: string | null;
   senderAvatarColor?: string;
   id: string;
@@ -73,11 +91,14 @@ export interface Message {
   senderType: SenderType;
   senderName: string;
   content: string;
-  openimMessageId: string | null;
   createdAt: string;
 }
 
 export interface TicketView extends Ticket {
+  initiatorName: string;
+  initiatorRole: Role;
+  targetName: string | null;
+  targetRole: Role | null;
   robotAvatarUrl: string | null;
   robotAvatarColor: string;
   projectName: string;

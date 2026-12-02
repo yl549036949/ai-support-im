@@ -9,6 +9,10 @@ import type {
 import { createToken, decryptAccountApiKey, encryptAccountApiKey, hashPassword, hashToken, verifyPassword } from './security.js';
 import { generateTotpSecret, verifyTotp } from './totp.js';
 import { APPROVAL_OTHER_OPTION, approvalOptions } from './approval.js';
+import { RoleStore, RoleError, identity } from './roles.js';
+import { canReceive, hasPermission } from './permissions.js';
+import { removeRetiredColumns } from './migrations.js';
+import { FileStore } from './files.js';
 
 export class BusinessError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
@@ -17,6 +21,10 @@ const avatarColors = ['#175CD3', '#7F56D9', '#039855', '#DC6803', '#C11574', '#0
 
 type Row = Record<string, unknown>;
 type TicketFilters = {
+  id?: string;
+  visibilityAccount?: Account;
+  participantRobotId?: string;
+  direction?: 'incoming' | 'outgoing';
   projectId?: string;
   assigneeId?: string;
   status?: TicketStatus | 'CLOSED';
@@ -37,13 +45,14 @@ function mapProject(row: Row): Project {
   };
 }
 
-function mapAccount(row: Row): Account {
+function mapAccountBase(row: Row): Account {
   return {
+    description: String(row.description ?? ''),
     avatarUrl: row.avatar_url ? String(row.avatar_url) : null,
     avatarColor: String(row.avatar_color ?? '#175CD3'), totpEnabled: Boolean(row.totp_secret),
     id: String(row.id), projectId: row.project_id ? String(row.project_id) : null,
     username: String(row.username), displayName: String(row.display_name), role: row.role as Role,
-    openimUserId: String(row.openim_user_id), status: row.status as Account['status'],
+    status: row.status as Account['status'],
     createdAt: String(row.created_at),
   };
 }
@@ -60,12 +69,13 @@ function mapTicket(row: Row): Ticket {
   const type = (row.type ?? 'CHAT') as Ticket['type'];
   const options = JSON.parse(String(row.options ?? '[]')) as string[];
   return {
+    initiatorId: String(row.initiator_id ?? row.robot_id), targetAccountId: row.target_account_id ? String(row.target_account_id) : null,
     type, options: type === 'APPROVAL' ? approvalOptions(options) : options,
     decision: row.decision ? JSON.parse(String(row.decision)) as Ticket['decision'] : null,
     transferred: Boolean(row.transferred), waitingExpiresAt: row.waiting_expires_at ? String(row.waiting_expires_at) : null,
     id: String(row.id), projectId: String(row.project_id), robotId: String(row.robot_id),
     assigneeId: row.assignee_id ? String(row.assignee_id) : null, title: String(row.title),
-    status: row.status as TicketStatus, openimGroupId: row.openim_group_id ? String(row.openim_group_id) : null,
+    status: row.status as TicketStatus,
     lastMessageAt: String(row.last_message_at), expiresAt: row.expires_at ? String(row.expires_at) : null,
     acceptedAt: row.accepted_at ? String(row.accepted_at) : null,
     closedAt: row.closed_at ? String(row.closed_at) : null,
@@ -76,9 +86,11 @@ function mapTicket(row: Row): Ticket {
 
 function mapMessage(row: Row): Message {
   return {
+    attachments: [],
+    sender: row.sender_identity ? JSON.parse(String(row.sender_identity)) : null,
     id: String(row.id), ticketId: String(row.ticket_id), senderId: String(row.sender_id),
     senderType: row.sender_type as SenderType, senderName: String(row.sender_name),
-    content: String(row.content), openimMessageId: row.openim_message_id ? String(row.openim_message_id) : null,
+    content: String(row.content),
     createdAt: String(row.created_at),
   };
 }
@@ -118,25 +130,30 @@ function mapWebhookDelivery(row: Row): WebhookDelivery {
 
 export class Store {
   readonly db: DatabaseSync;
+  readonly roles: RoleStore;
+  readonly files: FileStore;
+  private mapAccount = (row: Row): Account => this.roles.enrich(mapAccountBase(row), row.role_id ? String(row.role_id) : null);
 
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     this.migrate();
+    this.roles = new RoleStore(this.db);
+    this.files = new FileStore(this.db);
   }
 
   private migrate() {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS projects (
-        id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+        id TEXT PRIMARY KEY, name TEXT NOT NULL,
         idle_timeout_minutes INTEGER NOT NULL DEFAULT 20,
         status TEXT NOT NULL DEFAULT 'ACTIVE', created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS accounts (
         id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id), username TEXT NOT NULL UNIQUE,
         display_name TEXT NOT NULL, role TEXT NOT NULL, password_hash TEXT,
-        api_key_hash TEXT UNIQUE, openim_user_id TEXT NOT NULL UNIQUE,
+        api_key_hash TEXT UNIQUE,
         status TEXT NOT NULL DEFAULT 'ACTIVE', created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS project_access_keys (
@@ -150,14 +167,14 @@ export class Store {
       CREATE TABLE IF NOT EXISTS tickets (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
         robot_id TEXT NOT NULL REFERENCES accounts(id), assignee_id TEXT REFERENCES accounts(id),
-        title TEXT NOT NULL, status TEXT NOT NULL, openim_group_id TEXT,
+        title TEXT NOT NULL, status TEXT NOT NULL,
         last_message_at TEXT NOT NULL, expires_at TEXT, accepted_at TEXT,
         closed_at TEXT, close_reason TEXT, created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id),
         sender_id TEXT NOT NULL, sender_type TEXT NOT NULL, sender_name TEXT NOT NULL,
-        content TEXT NOT NULL, openim_message_id TEXT UNIQUE, created_at TEXT NOT NULL
+        content TEXT NOT NULL, created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS project_webhooks (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -198,21 +215,27 @@ export class Store {
       }
     };
     addColumns('projects', { waiting_timeout_minutes: 'INTEGER NOT NULL DEFAULT 0', max_open_tickets_per_ai: 'INTEGER NOT NULL DEFAULT 0' });
-    addColumns('accounts', { avatar_url: 'TEXT', avatar_color: "TEXT NOT NULL DEFAULT '#175CD3'", totp_secret: 'TEXT', totp_pending: 'TEXT', totp_pending_expires: 'TEXT', totp_last_step: 'INTEGER NOT NULL DEFAULT -1' });
+    addColumns('accounts', { description: "TEXT NOT NULL DEFAULT ''", avatar_url: 'TEXT', avatar_color: "TEXT NOT NULL DEFAULT '#175CD3'", totp_secret: 'TEXT', totp_pending: 'TEXT', totp_pending_expires: 'TEXT', totp_last_step: 'INTEGER NOT NULL DEFAULT -1' });
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_accounts_directory ON accounts(project_id, status, role, created_at, id)');
     if (!accountColumns.some(column => column.name === 'avatar_color')) {
       for (const row of this.db.prepare('SELECT id FROM accounts').all() as Row[]) {
         this.db.prepare('UPDATE accounts SET avatar_color = ? WHERE id = ?').run(avatarColors[Math.floor(Math.random() * avatarColors.length)]!, String(row.id));
       }
     }
     addColumns('tickets', { type: "TEXT NOT NULL DEFAULT 'CHAT'", options: "TEXT NOT NULL DEFAULT '[]'", decision: 'TEXT', transferred: 'INTEGER NOT NULL DEFAULT 0', waiting_expires_at: 'TEXT' });
+    addColumns('tickets', { initiator_id: 'TEXT REFERENCES accounts(id)', target_account_id: 'TEXT REFERENCES accounts(id)' });
+    this.db.exec('UPDATE tickets SET initiator_id = robot_id WHERE initiator_id IS NULL');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_tickets_initiator_status ON tickets(initiator_id, status); CREATE INDEX IF NOT EXISTS idx_tickets_target_status ON tickets(target_account_id, status)');
+    // Older versions cleared the transfer marker on acceptance. Restore it for
+    // the current targeted assignment when the last routing event was a transfer.
+    this.db.exec(`UPDATE tickets SET transferred = 1 WHERE transferred = 0 AND target_account_id IS NOT NULL
+      AND (SELECT event_type FROM outbox_events e WHERE e.ticket_id = tickets.id
+        AND e.event_type IN ('ticket.transferred', 'ticket.released') ORDER BY e.sequence DESC LIMIT 1) = 'ticket.transferred'`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS login_challenges (
       token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
       expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
     )`);
-    this.db.prepare(`
-      UPDATE accounts SET api_key_encrypted = ?
-      WHERE role = 'ROBOT' AND api_key_hash = ? AND api_key_encrypted IS NULL
-    `).run(encryptAccountApiKey('demo-ai-key'), hashToken('demo-ai-key'));
+    removeRetiredColumns(this.db);
   }
 
   initializeAdministrator(input: { username?: string; password?: string }): boolean {
@@ -233,9 +256,9 @@ export class Store {
       }
       const id = randomUUID();
       this.db.prepare(`
-        INSERT INTO accounts (id, project_id, username, display_name, role, password_hash, openim_user_id, status, created_at, avatar_color)
-        VALUES (?, NULL, ?, '系统管理员', 'ADMIN', ?, ?, 'ACTIVE', ?, ?)
-      `).run(id, username, hashPassword(password), `admin_${id}`, now(), avatarColors[Math.floor(Math.random() * avatarColors.length)]!);
+        INSERT INTO accounts (id, project_id, username, display_name, role, password_hash, status, created_at, avatar_color)
+        VALUES (?, NULL, ?, '系统管理员', 'ADMIN', ?, 'ACTIVE', ?, ?)
+      `).run(id, username, hashPassword(password), now(), avatarColors[Math.floor(Math.random() * avatarColors.length)]!);
       this.db.exec('COMMIT');
       return true;
     } catch (error) {
@@ -269,7 +292,7 @@ export class Store {
       SELECT a.* FROM sessions s JOIN accounts a ON a.id = s.account_id
       WHERE s.token_hash = ? AND s.expires_at > ? AND a.status = 'ACTIVE'
     `).get(hashToken(token), now()) as Row | undefined;
-    return row ? mapAccount(row) : null;
+    return row ? this.mapAccount(row) : null;
   }
 
   verifyPasswordForAccount(id: string, password: string): boolean {
@@ -318,11 +341,12 @@ export class Store {
     this.db.prepare('DELETE FROM login_challenges WHERE account_id = ?').run(id);
   }
 
-  updateProfile(id: string, input: { displayName?: string; password?: string; avatarUrl?: string | null }): Account {
+  updateProfile(id: string, input: { displayName?: string; description?: string; password?: string; avatarUrl?: string | null }): Account {
     const current = this.getAccount(id)!;
     this.db.prepare('UPDATE accounts SET display_name = ?, password_hash = COALESCE(?, password_hash), avatar_url = ? WHERE id = ?')
       .run(input.displayName ?? current.displayName, input.password ? hashPassword(input.password) : null,
         input.avatarUrl === undefined ? current.avatarUrl : input.avatarUrl, id);
+    if (input.description !== undefined) this.db.prepare('UPDATE accounts SET description = ? WHERE id = ?').run(input.description, id);
     if (input.password) this.revokeSessions(id);
     return this.getAccount(id)!;
   }
@@ -330,7 +354,7 @@ export class Store {
   robotByApiKey(key: string): Account | null {
     const row = this.db.prepare(`SELECT * FROM accounts WHERE api_key_hash = ? AND role = 'ROBOT' AND status = 'ACTIVE'`)
       .get(hashToken(key)) as Row | undefined;
-    return row ? mapAccount(row) : null;
+    return row ? this.mapAccount(row) : null;
   }
 
   listProjects(): Project[] {
@@ -344,8 +368,8 @@ export class Store {
 
   createProject(input: { name: string; idleTimeoutMinutes: number; waitingTimeoutMinutes?: number; maxOpenTicketsPerAi?: number }): Project {
     const project: Project = { id: randomUUID(), waitingTimeoutMinutes: 0, maxOpenTicketsPerAi: 0, ...input, status: 'ACTIVE', createdAt: now() };
-    this.db.prepare('INSERT INTO projects (id, code, name, idle_timeout_minutes, status, created_at, waiting_timeout_minutes, max_open_tickets_per_ai) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-      project.id, `project-${project.id}`, project.name, project.idleTimeoutMinutes, project.status, project.createdAt,
+    this.db.prepare('INSERT INTO projects (id, name, idle_timeout_minutes, status, created_at, waiting_timeout_minutes, max_open_tickets_per_ai) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      project.id, project.name, project.idleTimeoutMinutes, project.status, project.createdAt,
       project.waitingTimeoutMinutes, project.maxOpenTicketsPerAi,
     );
     return project;
@@ -432,41 +456,78 @@ export class Store {
   listAccounts(projectId: string): Account[] {
     return (this.db.prepare(`
       SELECT * FROM accounts WHERE project_id = ? AND status <> 'DELETED' ORDER BY role, created_at
-    `).all(projectId) as Row[]).map(mapAccount);
+    `).all(projectId) as Row[]).map(this.mapAccount);
+  }
+
+  listAccountDirectoryPage(input: { projectId: string; role?: 'ROBOT' | 'AGENT'; roleId?: string; allowedRoles?: Array<'ROBOT' | 'AGENT'>; ticketType?: Ticket['type']; excludeIds: string[]; keyword: string; page: number; pageSize: number }) {
+    const clauses = ["project_id = ?", "status = 'ACTIVE'", "role IN ('ROBOT', 'AGENT')"];
+    const args: string[] = [input.projectId];
+    if (input.role) { clauses.push('role = ?'); args.push(input.role); }
+    if (input.roleId) { clauses.push('role_id = ?'); args.push(input.roleId); }
+    if (input.allowedRoles) { clauses.push(`role IN (${input.allowedRoles.length ? input.allowedRoles.map(() => '?').join(',') : "''"})`); args.push(...input.allowedRoles); }
+    const memberReceive = input.ticketType === 'CHAT' ? ['chat.accept'] : input.ticketType === 'APPROVAL' ? ['approval.accept'] : ['chat.accept', 'approval.accept'];
+    const aiReceive = input.ticketType === 'CHAT' ? ['chat.receive'] : input.ticketType === 'APPROVAL' ? ['approval.receive'] : ['chat.receive', 'approval.receive'];
+    const has = (keys: string[]) => `EXISTS (SELECT 1 FROM permission_roles pr, json_each(pr.permissions) permission WHERE pr.id = accounts.role_id AND permission.value IN (${keys.map(() => '?').join(',')}))`;
+    clauses.push(`((role = 'AGENT' AND ${has(memberReceive)} AND ${has(['ticket.read'])}) OR (role = 'ROBOT' AND ${has(aiReceive)} AND ${has(['ai.read'])}))`);
+    args.push(...memberReceive, 'ticket.read', ...aiReceive, 'ai.read');
+    if (input.excludeIds.length) { clauses.push(`id NOT IN (${input.excludeIds.map(() => '?').join(', ')})`); args.push(...input.excludeIds); }
+    const keyword = input.keyword.trim().toLowerCase();
+    if (keyword) {
+      clauses.push('(INSTR(LOWER(username), ?) > 0 OR INSTR(LOWER(display_name), ?) > 0 OR INSTR(LOWER(description), ?) > 0)');
+      args.push(keyword, keyword, keyword);
+    }
+    const where = clauses.join(' AND ');
+    const total = Number((this.db.prepare(`SELECT COUNT(*) count FROM accounts WHERE ${where}`).get(...args) as Row).count);
+    const totalPages = Math.max(1, Math.ceil(total / input.pageSize));
+    const page = Math.min(input.page, totalPages);
+    const rows = this.db.prepare(`SELECT id, username, display_name, description, role, avatar_url, avatar_color, role_id, status
+      FROM accounts WHERE ${where} ORDER BY role, created_at, id LIMIT ? OFFSET ?`)
+      .all(...args, input.pageSize, (page - 1) * input.pageSize) as Row[];
+    const accounts = rows.map(row => {
+      const account = this.mapAccount(row);
+      const { id, username, displayName, description, role, avatarUrl, avatarColor, roleType, roleId, roleInfo, capabilities } = account;
+      return { id, username, displayName, description, role, avatarUrl, avatarColor, roleType, roleId, roleInfo, capabilities };
+    });
+    return { accounts, pagination: { page, pageSize: input.pageSize, total, totalPages } };
   }
 
   getAccount(id: string): Account | null {
     const row = this.db.prepare(`SELECT * FROM accounts WHERE id = ? AND status <> 'DELETED'`).get(id) as Row | undefined;
-    return row ? mapAccount(row) : null;
+    return row ? this.mapAccount(row) : null;
   }
 
-  createAccount(input: { projectId: string; username: string; displayName: string; role: 'ROBOT' | 'AGENT'; password?: string; avatarUrl?: string | null }): { account: Account; apiKey?: string } {
+  createAccount(input: { projectId: string; username: string; displayName: string; description?: string; role: 'ROBOT' | 'AGENT'; roleId?: string; password?: string; avatarUrl?: string | null }): { account: Account; apiKey?: string } {
+    const permissionRole = this.roles.resolve(input.role === 'ROBOT' ? 'AI' : 'MEMBER', input.roleId);
     const id = randomUUID();
     const apiKey = input.role === 'ROBOT' ? createToken('ai') : undefined;
     const createdAt = now();
     this.db.prepare(`
-      INSERT INTO accounts (id, project_id, username, display_name, role, password_hash, api_key_hash, api_key_encrypted, openim_user_id, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+      INSERT INTO accounts (id, project_id, username, display_name, role, password_hash, api_key_hash, api_key_encrypted, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
     `).run(
       id, input.projectId, input.username, input.displayName, input.role,
       input.role === 'AGENT' ? hashPassword(input.password ?? '') : null,
       apiKey ? hashToken(apiKey) : null, apiKey ? encryptAccountApiKey(apiKey) : null,
-      `${input.role.toLowerCase()}_${id}`, createdAt,
+      createdAt,
     );
-    this.db.prepare('UPDATE accounts SET avatar_url = ?, avatar_color = ? WHERE id = ?')
-      .run(input.avatarUrl ?? null, avatarColors[Math.floor(Math.random() * avatarColors.length)]!, id);
+    this.db.prepare('UPDATE accounts SET avatar_url = ?, avatar_color = ?, description = ? WHERE id = ?')
+      .run(input.avatarUrl ?? null, avatarColors[Math.floor(Math.random() * avatarColors.length)]!, input.description ?? '', id);
+    this.db.prepare('UPDATE accounts SET role_id = ? WHERE id = ?').run(permissionRole.id, id);
     return { account: this.getAccount(id)!, apiKey };
   }
 
-  updateAccount(id: string, projectId: string, input: { displayName?: string; status?: Account['status']; password?: string; avatarUrl?: string | null }): Account | null {
+  updateAccount(id: string, projectId: string, input: { displayName?: string; description?: string; status?: Account['status']; password?: string; avatarUrl?: string | null; roleId?: string }): Account | null {
     const current = this.getAccount(id);
     if (!current || current.projectId !== projectId || current.role === 'ADMIN') return null;
+    const permissionRole = input.roleId ? this.roles.resolve(current.role === 'ROBOT' ? 'AI' : 'MEMBER', input.roleId) : null;
     const passwordHash = input.password && current.role === 'AGENT' ? hashPassword(input.password) : null;
     this.db.prepare(`
       UPDATE accounts SET display_name = ?, status = ?, password_hash = COALESCE(?, password_hash)
       WHERE id = ? AND project_id = ?
     `).run(input.displayName ?? current.displayName, input.status ?? current.status, passwordHash, id, projectId);
     if (input.avatarUrl !== undefined) this.db.prepare('UPDATE accounts SET avatar_url = ? WHERE id = ?').run(input.avatarUrl, id);
+    if (input.description !== undefined) this.db.prepare('UPDATE accounts SET description = ? WHERE id = ?').run(input.description, id);
+    if (permissionRole) this.db.prepare('UPDATE accounts SET role_id = ? WHERE id = ?').run(permissionRole.id, id);
     return this.getAccount(id);
   }
 
@@ -505,43 +566,60 @@ export class Store {
 
   getAccountByUsername(username: string): Account | null {
     const row = this.db.prepare(`SELECT * FROM accounts WHERE username = ? AND status <> 'DELETED'`).get(username) as Row | undefined;
-    return row ? mapAccount(row) : null;
+    return row ? this.mapAccount(row) : null;
   }
 
   listProjectRobots(projectId: string): Account[] {
     return (this.db.prepare(`
       SELECT * FROM accounts WHERE project_id = ? AND role = 'ROBOT' AND status <> 'DELETED' ORDER BY created_at DESC
     `).all(projectId) as Row[])
-      .map(mapAccount);
+      .map(this.mapAccount);
   }
 
-  updateProjectRobot(id: string, projectId: string, input: { displayName?: string; status?: Account['status'] }): Account | null {
+  updateProjectRobot(id: string, projectId: string, input: { displayName?: string; description?: string; status?: Account['status'] }): Account | null {
     const current = this.getAccount(id);
     if (!current || current.role !== 'ROBOT') return null;
     return this.updateAccount(id, projectId, input);
   }
 
-  createTicket(input: { projectId: string; robotId: string; title: string; content: string; type?: Ticket['type']; options?: string[] }): { ticket: Ticket; message: Message } {
+  createTicket(input: { projectId: string; robotId: string; initiatorId?: string; targetAccountId?: string; title: string; content: string; type?: Ticket['type']; options?: string[]; attachmentIds?: string[]; idempotencyKey?: string }): { ticket: Ticket; message: Message } {
+    const actorId = input.initiatorId ?? input.robotId, scope = `ticket.create:${input.projectId}`;
     const createdAt = now();
     const ticketId = randomUUID();
-    const robot = this.getAccount(input.robotId)!;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const project = this.getProject(input.projectId);
       if (!project || project.status !== 'ACTIVE') throw new BusinessError('PROJECT_DISABLED', '项目不存在或已停用');
-      const count = Number((this.db.prepare("SELECT COUNT(*) count FROM tickets WHERE robot_id = ? AND status IN ('WAITING', 'PROCESSING')").get(input.robotId) as Row).count);
-      if (project.maxOpenTicketsPerAi > 0 && count >= project.maxOpenTicketsPerAi) throw new BusinessError('AI_TICKET_LIMIT', '当前 AI 未结束工单数量已达到项目上限');
+      const initiator = this.getAccount(input.initiatorId ?? input.robotId);
+      if (!initiator || initiator.status !== 'ACTIVE' || (initiator.role !== 'ADMIN' && initiator.projectId !== project.id)) throw new BusinessError('INVALID_INITIATOR', '发起账号不可用或不属于该项目');
+      const target = input.targetAccountId ? this.getAccount(input.targetAccountId) : null;
+      if (input.targetAccountId && (!target || target.projectId !== project.id || target.status !== 'ACTIVE' || target.role === 'ADMIN' || target.id === initiator.id)) throw new BusinessError('INVALID_TARGET_ACCOUNT', '请选择同项目其他正常的 AI 或企业成员账号');
+      if (initiator.role !== 'ROBOT' && (!target || target.role !== 'ROBOT' || (input.type ?? 'CHAT') !== 'CHAT')) throw new BusinessError('HUMAN_TICKET_CHAT_ONLY', '人工仅可向指定 AI 发起对话工单');
+      const robotId = initiator.role === 'ROBOT' ? initiator.id : target!.id;
+      const permission = initiator.role === 'ROBOT' ? `${input.type === 'APPROVAL' ? 'approval' : 'chat'}.create.${!target ? 'public' : target.role === 'ROBOT' ? 'ai' : 'member'}` : 'ticket.create';
+      if (!hasPermission(initiator, permission)) throw new RoleError('PERMISSION_DENIED', '当前角色无权发起该工单', 403);
+      const replay = this.files.replay<{ ticket: Ticket; message: Message }>(actorId, scope, input.idempotencyKey, input);
+      if (replay) { this.db.exec('COMMIT'); return replay; }
+      if (target && !canReceive(target, input.type ?? 'CHAT')) throw new RoleError('TARGET_PERMISSION_DENIED', '接收账号未开启该类型工单的处理权限', 409);
+      if (initiator.role === 'ROBOT') {
+        const count = Number((this.db.prepare("SELECT COUNT(*) count FROM tickets WHERE COALESCE(initiator_id, robot_id) = ? AND status IN ('WAITING', 'PROCESSING')").get(initiator.id) as Row).count);
+        if (project.maxOpenTicketsPerAi > 0 && count >= project.maxOpenTicketsPerAi) throw new BusinessError('AI_TICKET_LIMIT', '当前 AI 未结束工单数量已达到项目上限');
+      }
+      const automatic = target?.role === 'ROBOT';
       this.db.prepare(`
-        INSERT INTO tickets (id, project_id, robot_id, title, status, last_message_at, created_at, type, options, waiting_expires_at)
-        VALUES (?, ?, ?, ?, 'WAITING', ?, ?, ?, ?, ?)
-      `).run(ticketId, input.projectId, input.robotId, input.title, createdAt, createdAt, input.type ?? 'CHAT', JSON.stringify(input.type === 'APPROVAL' ? approvalOptions(input.options ?? []) : []),
-        project.waitingTimeoutMinutes ? new Date(Date.now() + project.waitingTimeoutMinutes * 60000).toISOString() : null);
-      const message = this.insertMessage({ ticketId, senderId: robot.id, senderType: 'ROBOT', senderName: robot.displayName, content: input.content }, false);
+        INSERT INTO tickets (id, project_id, robot_id, initiator_id, target_account_id, assignee_id, title, status,
+          last_message_at, created_at, type, options, waiting_expires_at, accepted_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(ticketId, project.id, robotId, initiator.id, target?.id ?? null, target?.id ?? null, input.title,
+        automatic ? 'PROCESSING' : 'WAITING', createdAt, createdAt, input.type ?? 'CHAT',
+        JSON.stringify(input.type === 'APPROVAL' ? approvalOptions(input.options ?? []) : []),
+        !automatic && project.waitingTimeoutMinutes ? new Date(Date.now() + project.waitingTimeoutMinutes * 60000).toISOString() : null,
+        automatic ? createdAt : null, automatic ? new Date(Date.now() + project.idleTimeoutMinutes * 60000).toISOString() : null);
+      const message = this.insertMessage({ ticketId, senderId: initiator.id, senderType: initiator.role === 'ROBOT' ? 'ROBOT' : 'AGENT', senderName: initiator.displayName, content: input.content, attachmentIds: input.attachmentIds }, false);
       const ticket = this.getTicket(ticketId)!;
-      this.enqueueWebhookEvent({
-        projectId: input.projectId, ticketId, robotId: input.robotId, eventType: 'ticket.created',
-        data: { ticket, message },
-      });
+      this.enqueueWebhookEvent({ projectId: project.id, ticketId, robotId, eventType: 'ticket.created', data: { ticket, message } });
+      if (automatic) this.enqueueWebhookEvent({ projectId: project.id, ticketId, robotId, eventType: 'ticket.processing', data: { ticket, agent: { id: target.id, displayName: target.displayName, role: target.role } } });
+      this.files.remember(actorId, scope, input.idempotencyKey, input, { ticket, message });
       this.db.exec('COMMIT');
       return { ticket, message };
     } catch (error) {
@@ -552,33 +630,57 @@ export class Store {
 
   getTicket(id: string): Ticket | null {
     const row = this.db.prepare('SELECT t.*, p.idle_timeout_minutes FROM tickets t JOIN projects p ON p.id = t.project_id WHERE t.id = ?').get(id) as Row | undefined;
-    return row ? { ...mapTicket(row), idleTimeoutMinutes: Number(row.idle_timeout_minutes) } : null;
+    return row ? { ...this.ticketIdentities(mapTicket(row)), decisionActor: row.decision_identity ? JSON.parse(String(row.decision_identity)) : null, idleTimeoutMinutes: Number(row.idle_timeout_minutes) } : null;
+  }
+
+  private ticketIdentities(ticket: Ticket): Ticket {
+    return { ...ticket, initiator: identity(this.getAccount(ticket.initiatorId)), target: ticket.targetAccountId ? identity(this.getAccount(ticket.targetAccountId)) : null,
+      assignee: ticket.assigneeId ? identity(this.getAccount(ticket.assigneeId)) : null };
   }
 
   private ticketQuery(filters: TicketFilters): { sql: string; args: string[] } {
     const where: string[] = [];
     const args: string[] = [];
+    if (filters.id) { where.push('t.id = ?'); args.push(filters.id); }
+    const viewer = filters.visibilityAccount;
+    if (viewer && viewer.role !== 'ADMIN') {
+      const visible: string[] = [];
+      if (hasPermission(viewer, 'ticket.read')) { visible.push('(t.initiator_id = ? OR t.assignee_id = ?)'); args.push(viewer.id, viewer.id); }
+      if (hasPermission(viewer, 'public.read')) visible.push("(t.status = 'WAITING' AND t.assignee_id IS NULL AND t.target_account_id IS NULL)");
+      where.push(visible.length ? `(${visible.join(' OR ')})` : '0 = 1');
+      if (!hasPermission(viewer, 'history.read')) where.push("t.status NOT LIKE 'CLOSED_%'");
+    }
     if (filters.projectId) { where.push('t.project_id = ?'); args.push(filters.projectId); }
     if (filters.assigneeId) { where.push('t.assignee_id = ?'); args.push(filters.assigneeId); }
     if (filters.status === 'CLOSED') where.push("t.status LIKE 'CLOSED_%'");
     else if (filters.status) { where.push('t.status = ?'); args.push(filters.status); }
     if (filters.viewerAgentId) {
-      where.push("((t.status = 'WAITING' AND (t.assignee_id IS NULL OR t.assignee_id = ?)) OR (t.status <> 'WAITING' AND t.assignee_id = ?))");
-      args.push(filters.viewerAgentId, filters.viewerAgentId);
+      where.push("(t.initiator_id = ? OR (t.status = 'WAITING' AND (t.assignee_id IS NULL OR t.assignee_id = ?)) OR (t.status <> 'WAITING' AND t.assignee_id = ?))");
+      args.push(filters.viewerAgentId, filters.viewerAgentId, filters.viewerAgentId);
+    }
+    if (filters.participantRobotId) {
+      const id = filters.participantRobotId;
+      if (filters.direction === 'incoming') { where.push('t.target_account_id = ?'); args.push(id); }
+      else if (filters.direction === 'outgoing') { where.push('t.initiator_id = ?'); args.push(id); }
+      else { where.push('(t.initiator_id = ? OR t.target_account_id = ?)'); args.push(id, id); }
     }
     const keyword = filters.keyword?.trim().toLowerCase();
     if (keyword) {
       const idKeyword = keyword.replace(/^#+\s*/, '');
       where.push(`(INSTR(LOWER(t.title), ?) > 0 OR (? <> '' AND INSTR(LOWER(t.id), ?) > 0)
         OR INSTR(LOWER(r.display_name), ?) > 0 OR INSTR(LOWER(p.name), ?) > 0
-        OR INSTR(LOWER((SELECT content FROM messages m WHERE m.ticket_id = t.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)), ?) > 0)`);
-      args.push(keyword, idKeyword, idKeyword, keyword, keyword, keyword);
+        OR INSTR(LOWER(i.display_name), ?) > 0 OR INSTR(LOWER(target.display_name), ?) > 0
+        OR INSTR(LOWER((SELECT COALESCE(NULLIF(content, ''), '[文件] ' || (SELECT GROUP_CONCAT(name, '、') FROM files f WHERE f.message_id = m.id), '') FROM messages m WHERE m.ticket_id = t.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)), ?) > 0)`);
+      args.push(keyword, idKeyword, idKeyword, keyword, keyword, keyword, keyword, keyword);
     }
     const sql = `
       SELECT t.*, p.name project_name, p.idle_timeout_minutes, r.display_name robot_name, a.display_name assignee_name, r.avatar_url robot_avatar_url, r.avatar_color robot_avatar_color,
-        (SELECT content FROM messages m WHERE m.ticket_id = t.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) last_message
+        i.display_name initiator_name, i.role initiator_role, target.display_name target_name, target.role target_role,
+        (SELECT COALESCE(NULLIF(content, ''), '[文件] ' || (SELECT GROUP_CONCAT(name, '、') FROM files f WHERE f.message_id = m.id), '') FROM messages m WHERE m.ticket_id = t.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) last_message
       FROM tickets t JOIN projects p ON p.id = t.project_id JOIN accounts r ON r.id = t.robot_id
       LEFT JOIN accounts a ON a.id = t.assignee_id
+      LEFT JOIN accounts i ON i.id = t.initiator_id
+      LEFT JOIN accounts target ON target.id = t.target_account_id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     `;
     return { sql, args };
@@ -586,7 +688,9 @@ export class Store {
 
   private mapTicketViews(rows: Row[]): TicketView[] {
     return rows.map(row => ({
-      ...mapTicket(row), idleTimeoutMinutes: Number(row.idle_timeout_minutes), projectName: String(row.project_name), robotName: String(row.robot_name),
+      ...this.ticketIdentities(mapTicket(row)), decisionActor: row.decision_identity ? JSON.parse(String(row.decision_identity)) : null, idleTimeoutMinutes: Number(row.idle_timeout_minutes), projectName: String(row.project_name), robotName: String(row.robot_name),
+      initiatorName: String(row.initiator_name ?? row.robot_name), initiatorRole: (row.initiator_role ?? 'ROBOT') as Role,
+      targetName: row.target_name ? String(row.target_name) : null, targetRole: row.target_role ? row.target_role as Role : null,
       robotAvatarUrl: row.robot_avatar_url ? String(row.robot_avatar_url) : null, robotAvatarColor: String(row.robot_avatar_color),
       assigneeName: row.assignee_name ? String(row.assignee_name) : null,
       lastMessage: row.last_message ? String(row.last_message) : null,
@@ -598,8 +702,14 @@ export class Store {
     return this.mapTicketViews(this.db.prepare(`${sql} ORDER BY CASE t.status WHEN 'WAITING' THEN 0 WHEN 'PROCESSING' THEN 1 ELSE 2 END, t.created_at DESC, t.id DESC`).all(...args) as Row[]);
   }
 
+  getTicketView(id: string): TicketView | null {
+    const { sql, args } = this.ticketQuery({ id });
+    const row = this.db.prepare(sql).get(...args) as Row | undefined;
+    return row ? this.mapTicketViews([row])[0]! : null;
+  }
+
   listAgentTicketPage(input: { projectId?: string; agentId: string; scope: 'all' | 'waiting' | 'processing' | 'closed'; status?: 'CLOSED_MANUAL' | 'CLOSED_TIMEOUT'; keyword: string; page: number; pageSize: number }) {
-    const filters: TicketFilters = { projectId: input.projectId, viewerAgentId: input.agentId, keyword: input.keyword };
+    const filters: TicketFilters = { projectId: input.projectId, viewerAgentId: input.agentId, keyword: input.keyword, visibilityAccount: this.getAccount(input.agentId) ?? undefined };
     if (input.scope === 'waiting') filters.status = 'WAITING';
     else if (input.scope === 'processing') filters.status = 'PROCESSING';
     else if (input.scope === 'closed') filters.status = input.status ?? 'CLOSED';
@@ -612,25 +722,28 @@ export class Store {
     return { tickets: this.mapTicketViews(rows), pagination: { page, pageSize: input.pageSize, total, totalPages } };
   }
 
-  acceptTicket(ticketId: string, agentId: string, groupId: string): Ticket | null {
+  listAiTicketPage(input: { projectId: string; robotId: string; direction?: 'incoming' | 'outgoing'; status?: TicketStatus | 'CLOSED'; keyword: string; page: number; pageSize: number }) {
+    const { sql, args } = this.ticketQuery({ projectId: input.projectId, participantRobotId: input.robotId, direction: input.direction, status: input.status, keyword: input.keyword });
+    const total = Number((this.db.prepare(`SELECT COUNT(*) count FROM (${sql})`).get(...args) as Row).count);
+    const totalPages = Math.max(1, Math.ceil(total / input.pageSize));
+    const page = Math.min(input.page, totalPages);
+    const rows = this.db.prepare(`${sql} ORDER BY t.last_message_at DESC, t.created_at DESC, t.id DESC LIMIT ? OFFSET ?`)
+      .all(...args, input.pageSize, (page - 1) * input.pageSize) as Row[];
+    return { tickets: this.mapTicketViews(rows), pagination: { page, pageSize: input.pageSize, total, totalPages } };
+  }
+
+  acceptTicket(ticketId: string, agentId: string): Ticket | null {
     const project = this.db.prepare(`SELECT p.* FROM tickets t JOIN projects p ON p.id = t.project_id WHERE t.id = ?`).get(ticketId) as Row | undefined;
     if (!project) return null;
     const acceptedAt = now();
     const expiresAt = new Date(Date.now() + Number(project.idle_timeout_minutes) * 60_000).toISOString();
     const result = this.db.prepare(`
-      UPDATE tickets SET assignee_id = ?, status = 'PROCESSING', openim_group_id = ?,
-        accepted_at = ?, expires_at = ?, waiting_expires_at = NULL, transferred = 0
+      UPDATE tickets SET assignee_id = ?, status = 'PROCESSING',
+        accepted_at = ?, expires_at = ?, waiting_expires_at = NULL
         WHERE id = ? AND status = 'WAITING' AND (assignee_id IS NULL OR assignee_id = ?)
           AND (waiting_expires_at IS NULL OR waiting_expires_at > ?)
-    `).run(agentId, groupId, acceptedAt, expiresAt, ticketId, agentId, acceptedAt);
+    `).run(agentId, acceptedAt, expiresAt, ticketId, agentId, acceptedAt);
     return result.changes === 1 ? this.getTicket(ticketId) : null;
-  }
-
-  releaseTicket(ticketId: string, agentId: string): void {
-    this.db.prepare(`
-      UPDATE tickets SET assignee_id = NULL, status = 'WAITING', openim_group_id = NULL,
-        accepted_at = NULL, expires_at = NULL WHERE id = ? AND assignee_id = ? AND status = 'PROCESSING'
-    `).run(ticketId, agentId);
   }
 
   routeTicket(ticketId: string, agent: Account, target: Account | null): { ticket: Ticket; message: Message } | null {
@@ -638,22 +751,33 @@ export class Store {
     try {
       const current = this.getTicket(ticketId);
       if (!current || current.status !== 'PROCESSING' || current.assigneeId !== agent.id) { this.db.exec('ROLLBACK'); return null; }
+      if (target && (!['AGENT', 'ROBOT'].includes(target.role) || target.status !== 'ACTIVE' || target.projectId !== current.projectId
+        || target.id === agent.id || target.id === current.initiatorId)) throw new BusinessError('INVALID_TRANSFER_TARGET', '请选择同项目其他正常企业成员或 AI，不能转回发起账号');
       const project = this.getProject(current.projectId)!;
-      this.db.prepare(`UPDATE tickets SET status = 'WAITING', assignee_id = ?, transferred = ?, openim_group_id = NULL,
-        accepted_at = NULL, expires_at = NULL, waiting_expires_at = ? WHERE id = ?`)
-        .run(target?.id ?? null, target ? 1 : 0, project.waitingTimeoutMinutes ? new Date(Date.now() + project.waitingTimeoutMinutes * 60000).toISOString() : null, ticketId);
+      const automatic = target?.role === 'ROBOT';
+      const routedAt = now();
+      this.db.prepare(`UPDATE tickets SET status = ?, assignee_id = ?, transferred = ?, target_account_id = ?,
+        accepted_at = ?, expires_at = ?, waiting_expires_at = ? WHERE id = ?`)
+        .run(automatic ? 'PROCESSING' : 'WAITING', target?.id ?? null, target ? 1 : 0, target?.id ?? null,
+          automatic ? routedAt : null, automatic ? new Date(Date.parse(routedAt) + project.idleTimeoutMinutes * 60000).toISOString() : null,
+          !automatic && project.waitingTimeoutMinutes ? new Date(Date.parse(routedAt) + project.waitingTimeoutMinutes * 60000).toISOString() : null, ticketId);
       const message = this.insertMessage({ ticketId, senderId: agent.id, senderType: 'SYSTEM', senderName: '系统',
-        content: target ? `${agent.displayName} 将工单转交给 ${target.displayName}` : `${agent.displayName} 释放了工单，等待项目内其他客服处理` }, false);
+        content: target ? `${agent.displayName} 将工单转交给 ${target.displayName}` : `${agent.displayName} 释放了工单，等待项目内其他企业成员处理` }, false);
       this.db.prepare('UPDATE tickets SET last_message_at = ? WHERE id = ?').run(message.createdAt, ticketId);
       const ticket = this.getTicket(ticketId)!;
       this.enqueueWebhookEvent({ projectId: ticket.projectId, ticketId, robotId: ticket.robotId,
         eventType: target ? 'ticket.transferred' : 'ticket.released', data: { ticket, message } });
+      if (automatic) this.enqueueWebhookEvent({ projectId: ticket.projectId, ticketId, robotId: ticket.robotId, eventType: 'ticket.processing',
+        data: { ticket, agent: { id: target.id, displayName: target.displayName, role: target.role } } });
       this.db.exec('COMMIT');
       return { ticket, message };
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
-  decideTicket(ticketId: string, agent: Account, option: string | null, input: string): { ticket: Ticket; message: Message } | null {
+  decideTicket(ticketId: string, agent: Account, option: string | null, input: string, attachmentIds: string[] = [], idempotencyKey?: string): { ticket: Ticket; message: Message } | null {
+    const scope = `ticket.decision:${ticketId}`, body = { option, input, attachmentIds };
+    const replay = this.files.replay<{ ticket: Ticket; message: Message }>(agent.id, scope, idempotencyKey, body);
+    if (replay) return replay;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.getTicket(ticketId);
@@ -663,35 +787,48 @@ export class Store {
       if (option === APPROVAL_OTHER_OPTION && !input) throw new BusinessError('INVALID_DECISION', '选择“其他”时必须填写内容');
       if (option !== APPROVAL_OTHER_OPTION && input) throw new BusinessError('INVALID_DECISION', '仅选择“其他”时可以填写内容');
       const decision: NonNullable<Ticket['decision']> = { option, input, agentId: agent.id, decidedAt: now() };
-      const message = this.insertMessage({ ticketId, senderId: agent.id, senderType: 'AGENT', senderName: agent.displayName,
-        content: `审批结果：${[option, input].filter(Boolean).join('；')}` }, false);
+      this.db.prepare('UPDATE tickets SET decision_identity = ? WHERE id = ?').run(JSON.stringify(identity(agent)), ticketId);
+      const message = this.insertMessage({ ticketId, senderId: agent.id, senderType: agent.role === 'ROBOT' ? 'ROBOT' : 'AGENT', senderName: agent.displayName,
+        content: `审批结果：${[option, input].filter(Boolean).join('；')}`, attachmentIds }, false);
       this.db.prepare("UPDATE tickets SET decision = ?, status = 'CLOSED_MANUAL', closed_at = ?, close_reason = '审批已完成', last_message_at = ? WHERE id = ?")
         .run(JSON.stringify(decision), decision.decidedAt, message.createdAt, ticketId);
       const ticket = this.getTicket(ticketId)!;
-      for (const eventType of ['ticket.message.agent', 'ticket.approval.completed', 'ticket.closed.manual'] as const) {
+      for (const eventType of [agent.role === 'ROBOT' ? 'ticket.message.robot' : 'ticket.message.agent', 'ticket.approval.completed', 'ticket.closed.manual'] as const) {
         this.enqueueWebhookEvent({ projectId: ticket.projectId, ticketId, robotId: ticket.robotId, eventType, data: { ticket, message, decision } });
       }
+      this.files.remember(agent.id, scope, idempotencyKey, body, { ticket, message });
       this.db.exec('COMMIT');
       return { ticket, message };
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
-  private insertMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; openimMessageId?: string }, touch = true): Message {
+  private insertMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; attachmentIds?: string[] }, touch = true): Message {
     const sender = this.getAccount(input.senderId);
     const message: Message = {
+      attachments: [],
+      sender: identity(sender),
       senderAvatarUrl: sender?.avatarUrl, senderAvatarColor: sender?.avatarColor,
       id: randomUUID(), ticketId: input.ticketId, senderId: input.senderId, senderType: input.senderType,
-      senderName: input.senderName, content: input.content, openimMessageId: input.openimMessageId ?? null, createdAt: now(),
+      senderName: input.senderName, content: input.content, createdAt: now(),
     };
-    this.db.prepare(`INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    this.db.prepare(`INSERT INTO messages (id, ticket_id, sender_id, sender_type, sender_name, content, created_at, sender_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
       message.id, message.ticketId, message.senderId, message.senderType, message.senderName,
-      message.content, message.openimMessageId, message.createdAt,
+      message.content, message.createdAt, JSON.stringify(message.sender),
     );
+    if (input.attachmentIds?.length) {
+      const ticket = this.getTicket(input.ticketId)!;
+      if (!sender || !hasPermission(sender, 'file.send')) throw new BusinessError('PERMISSION_DENIED', '当前角色没有发送文件权限');
+      message.attachments = this.files.bind(input.attachmentIds, message.id, ticket.projectId, input.senderId);
+    }
     if (touch) this.touchTicket(input.ticketId, message.createdAt);
     return message;
   }
 
-  addMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; openimMessageId?: string }): Message | null {
+  addMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; attachmentIds?: string[]; idempotencyKey?: string }): Message | null {
+    const scope = `message.create:${input.ticketId}`;
+    const body = { content: input.content, attachmentIds: input.attachmentIds ?? [] };
+    const replay = this.files.replay<Message>(input.senderId, scope, input.idempotencyKey, body);
+    if (replay) return replay;
     const ticket = this.getTicket(input.ticketId);
     if (!ticket || ticket.status !== 'PROCESSING') return null;
     this.db.exec('BEGIN');
@@ -703,6 +840,7 @@ export class Store {
         eventType: input.senderType === 'AGENT' ? 'ticket.message.agent' : 'ticket.message.robot',
         data: { ticket: updatedTicket, message },
       });
+      this.files.remember(input.senderId, scope, input.idempotencyKey, body, message);
       this.db.exec('COMMIT');
       return message;
     } catch (error) {
@@ -721,7 +859,7 @@ export class Store {
   listMessages(ticketId: string): Message[] {
     return (this.db.prepare(`SELECT m.*, a.avatar_url, a.avatar_color FROM messages m LEFT JOIN accounts a ON a.id = m.sender_id
       WHERE ticket_id = ? ORDER BY m.created_at, m.rowid`).all(ticketId) as Row[]).map(row => ({
-        ...mapMessage(row), senderAvatarUrl: row.avatar_url ? String(row.avatar_url) : null, senderAvatarColor: row.avatar_color ? String(row.avatar_color) : undefined,
+        ...mapMessage(row), attachments: this.files.forMessage(String(row.id)), senderAvatarUrl: row.avatar_url ? String(row.avatar_url) : null, senderAvatarColor: row.avatar_color ? String(row.avatar_color) : undefined,
       }));
   }
 
@@ -732,6 +870,7 @@ export class Store {
     allowedStatuses: Array<'WAITING' | 'PROCESSING'>;
     assigneeId?: string;
     robotId?: string;
+    initiatorId?: string;
     requireExpired?: boolean;
   }): Ticket | null {
     const statusPlaceholders = input.allowedStatuses.map(() => '?').join(', ');
@@ -739,6 +878,7 @@ export class Store {
     const args: string[] = [input.status, now(), input.reason, input.ticketId, ...input.allowedStatuses];
     if (input.assigneeId) { clauses.push('assignee_id = ?'); args.push(input.assigneeId); }
     if (input.robotId) { clauses.push('robot_id = ?'); args.push(input.robotId); }
+    if (input.initiatorId) { clauses.push('initiator_id = ?'); args.push(input.initiatorId); }
     if (input.requireExpired) {
       clauses.push('expires_at <= ?');
       args.push(now());
@@ -770,6 +910,10 @@ export class Store {
     });
   }
 
+  closeTicketByInitiator(ticketId: string, initiatorId: string): Ticket | null {
+    return this.closeTicketMatching({ ticketId, initiatorId, status: 'CLOSED_MANUAL', reason: '发起人主动结束', allowedStatuses: ['WAITING', 'PROCESSING'] });
+  }
+
   closeTicketByRobotWithMessage(input: {
     ticketId: string;
     robotId: string;
@@ -779,7 +923,7 @@ export class Store {
     this.db.exec('BEGIN');
     try {
       const current = this.getTicket(input.ticketId);
-      if (!current || current.robotId !== input.robotId || !['WAITING', 'PROCESSING'].includes(current.status)) {
+      if (!current || (current.initiatorId !== input.robotId && current.targetAccountId !== input.robotId) || !['WAITING', 'PROCESSING'].includes(current.status)) {
         this.db.exec('ROLLBACK');
         return null;
       }
@@ -804,8 +948,8 @@ export class Store {
       const closeReason = `AI 主动结束：${input.content}`;
       const result = this.db.prepare(`
         UPDATE tickets SET status = 'CLOSED_MANUAL', closed_at = ?, close_reason = ?
-        WHERE id = ? AND robot_id = ? AND status IN ('WAITING', 'PROCESSING')
-      `).run(now(), closeReason, current.id, input.robotId);
+        WHERE id = ? AND (initiator_id = ? OR target_account_id = ?) AND status IN ('WAITING', 'PROCESSING')
+      `).run(now(), closeReason, current.id, input.robotId, input.robotId);
       if (result.changes !== 1) {
         this.db.exec('ROLLBACK');
         return null;
@@ -898,6 +1042,14 @@ export class Store {
     projectId: string; ticketId?: string | null; robotId?: string | null;
     eventType: WebhookEvent['eventType']; data: Record<string, unknown>; webhookId?: string;
   }): { event: WebhookEvent; deliveryIds: string[] } {
+    const legacyActor = input.data.agent as { id?: string } | undefined;
+    if (legacyActor?.id) {
+      const actor = identity(this.getAccount(legacyActor.id));
+      input = { ...input, data: { ...input.data, agent: { ...legacyActor, ...actor }, actor } };
+    } else {
+      const message = input.data.message as Message | undefined;
+      if (message?.sender) input = { ...input, data: { ...input.data, actor: message.sender } };
+    }
     const id = randomUUID();
     const createdAt = now();
     const sequenceRow = input.ticketId
@@ -911,8 +1063,11 @@ export class Store {
 
     const candidates = input.webhookId
       ? (this.db.prepare(`SELECT * FROM project_webhooks WHERE id = ? AND project_id = ? AND status = 'ACTIVE'`).all(input.webhookId, input.projectId) as Row[])
-      : (this.db.prepare(`SELECT * FROM project_webhooks WHERE project_id = ? AND status = 'ACTIVE' AND (robot_id IS NULL OR robot_id = ?)`).all(input.projectId, input.robotId ?? null) as Row[]);
-    const webhooks = candidates.filter(row => input.eventType === 'webhook.test' || (JSON.parse(String(row.event_types)) as string[]).includes(input.eventType));
+      : (this.db.prepare(`SELECT * FROM project_webhooks WHERE project_id = ? AND status = 'ACTIVE' AND (robot_id IS NULL OR robot_id = ?
+          OR robot_id IN (SELECT a.id FROM accounts a JOIN tickets t ON (a.id = t.initiator_id OR a.id = t.target_account_id) WHERE t.id = ? AND a.role = 'ROBOT'))`)
+        .all(input.projectId, input.robotId ?? null, input.ticketId ?? null) as Row[]);
+    const webhooks = candidates.filter(row => (!row.robot_id || this.aiWebhookAllowed(String(row.robot_id), input.ticketId ?? null))
+      && (input.eventType === 'webhook.test' || (JSON.parse(String(row.event_types)) as string[]).includes(input.eventType)));
     const deliveryIds: string[] = [];
     const insert = this.db.prepare(`
       INSERT INTO webhook_deliveries
@@ -931,6 +1086,13 @@ export class Store {
   getWebhookDelivery(id: string): WebhookDelivery | null {
     const row = this.db.prepare('SELECT * FROM webhook_deliveries WHERE id = ?').get(id) as Row | undefined;
     return row ? mapWebhookDelivery(row) : null;
+  }
+
+  aiWebhookAllowed(robotId: string, ticketId: string | null): boolean {
+    const account = this.getAccount(robotId);
+    if (!account || account.status !== 'ACTIVE' || !hasPermission(account, 'ai.read')) return false;
+    const ticket = ticketId ? this.getTicket(ticketId) : null;
+    return !ticketId || Boolean(ticket && account.projectId === ticket.projectId && [ticket.initiatorId, ticket.targetAccountId].includes(account.id));
   }
 
   getWebhookDeliveryContext(id: string): WebhookDeliveryContext | null {

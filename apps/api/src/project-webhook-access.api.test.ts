@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { Store } from './db.js';
-import { MockImGateway } from './openim.js';
 import { createApplication } from './server.js';
 import { WebhookDispatcher, signWebhookPayload, verifyWebhookSignature } from './webhooks.js';
 
@@ -11,14 +10,14 @@ afterEach(async () => { await Promise.all(cleanups.splice(0).map(cleanup => clea
 async function fixture() {
   const store = new Store(':memory:');
   store.initializeAdministrator({ username: 'test-admin', password: 'admin-password' });
-  const application = createApplication({ store, im: new MockImGateway(), webhookDispatcher: new WebhookDispatcher(store, async () => new Response('ok')) });
+  const application = createApplication({ store, webhookDispatcher: new WebhookDispatcher(store, async () => new Response('ok')) });
   cleanups.push(() => new Promise<void>(resolve => application.io.close(() => resolve())));
   const project = store.createProject({ name: 'Webhook 所属项目', idleTimeoutMinutes: 20 });
   const otherProject = store.createProject({ name: '其他项目', idleTimeoutMinutes: 20 });
   const key = store.createProjectAccessKey(project.id, 'Owner');
   const otherKey = store.createProjectAccessKey(otherProject.id, 'Other');
   const robot = store.createAccount({ projectId: project.id, username: 'test-ai', displayName: '测试 AI', role: 'ROBOT' });
-  const agent = store.createAccount({ projectId: project.id, username: 'test-agent', displayName: '测试客服', role: 'AGENT', password: 'agent-password' }).account;
+  const agent = store.createAccount({ projectId: project.id, username: 'test-agent', displayName: '测试成员', role: 'AGENT', password: 'agent-password' }).account;
   const admin = await request(application.app).post('/api/auth/login').send({ username: 'test-admin', password: 'admin-password' }).expect(200);
   const created = await request(application.app).post(`/api/open/projects/${project.id}/webhooks`).set('x-project-key', key.apiKey)
     .send({ name: 'Webhook 配置', url: 'https://example.com/hooks', eventTypes: ['ticket.created'] }).expect(201);
