@@ -40,9 +40,17 @@ export class RoleStore {
       }
       if (db.prepare('INSERT OR IGNORE INTO permission_migrations VALUES (?)').run('file-permissions-v1').changes) {
         for (const role of this.list()) {
-          const previous = allPermissions(role.roleType).filter(key => !key.startsWith('file.'));
+          const previous = allPermissions(role.roleType).filter(key => !key.startsWith('file.') && !key.startsWith('memory.'));
           if (role.permissions.length === previous.length && previous.every(key => role.permissions.includes(key))) {
-            db.prepare('UPDATE permission_roles SET permissions = ? WHERE id = ?').run(JSON.stringify(allPermissions(role.roleType)), role.id);
+            db.prepare('UPDATE permission_roles SET permissions = ? WHERE id = ?').run(JSON.stringify(allPermissions(role.roleType).filter(key => !key.startsWith('memory.'))), role.id);
+          }
+        }
+      }
+      if (db.prepare('INSERT OR IGNORE INTO permission_migrations VALUES (?)').run('memory-permissions-v1').changes) {
+        for (const role of this.list('AI')) {
+          const previous = allPermissions('AI').filter(key => !key.startsWith('memory.'));
+          if (role.permissions.length === previous.length && previous.every(key => role.permissions.includes(key))) {
+            db.prepare('UPDATE permission_roles SET permissions = ? WHERE id = ?').run(JSON.stringify(allPermissions('AI')), role.id);
           }
         }
       }

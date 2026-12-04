@@ -47,6 +47,7 @@ const PERMISSION_GROUPS: Record<'MEMBER' | 'AI', ReadonlyArray<{ title: string; 
     { title: '发起工单', keys: ['chat.create.public', 'chat.create.member', 'chat.create.ai', 'approval.create.public', 'approval.create.member', 'approval.create.ai'] },
     { title: '接收与处理', keys: ['chat.receive', 'approval.receive', 'ai.read', 'ai.reply', 'ai.context', 'ai.decide', 'ai.close'] },
     { title: '文件传输', keys: ['file.send', 'file.download'] },
+    { title: '记忆访问', keys: ['memory.read', 'memory.write'] },
   ],
 };
 
@@ -295,7 +296,11 @@ export function RoleSettings({ roles, catalog, onReload }: { roles: PermissionRo
                   </div>
                 ))}
               </div>
-              <p className="role-permissions-note">操作权限会自动包含必要的查看权限；提交审批结论包含开始处理审批权限；文件收发需同时具备对应工单访问权限。</p>
+              <p className="role-permissions-note">
+                {form.roleType === 'AI'
+                  ? '工单协作与文件操作权限会自动包含自身工单查询（ai.read）；记忆权限（查询、写入与删除）独立生效，仅开启记忆权限不会授予工单访问权限。'
+                  : '操作权限会自动包含必要的查看权限；提交审批结论包含开始处理审批权限；文件收发需同时具备对应工单访问权限。'}
+              </p>
             </fieldset>
             <label className="role-checkbox">
               <input

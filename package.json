@@ -7,7 +7,7 @@
   },
   "homepage": "https://github.com/yl549036949/blank-desk#readme",
   "bugs": "https://github.com/yl549036949/blank-desk/issues",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "license": "MIT",
   "packageManager": "pnpm@11.25.0",
@@ -15,6 +15,8 @@
     "node": ">=24"
   },
   "scripts": {
+    "memory:dev": "pnpm --filter @blank-desk/api memory:dev",
+    "memory:start": "pnpm --filter @blank-desk/api memory:start",
     "dev": "pnpm --parallel --filter @blank-desk/api --filter @blank-desk/web dev",
     "build": "pnpm -r build",
     "test": "pnpm -r test",

@@ -12,6 +12,9 @@ import { FileError } from './files.js';
 import { FileStorage } from './file-storage.js';
 import { registerFileRoutes } from './file-routes.js';
 import { metadataSchema } from './metadata.js';
+import { registerMemoryRoutes, secretMatches, memoryErrorHandler } from './memory/routes.js';
+import { MemoryError, type AiMemoryIdentity, type MemoryStore } from './memory/store.js';
+import type { MemoryEngine } from './memory/engine.js';
 import type { Account, Project, Ticket } from './types.js';
 import {
   assertWebhookConfiguration, createSigningSecret, encryptSigningSecret, decryptSigningSecret, validateWebhookUrl, WEBHOOK_EVENT_TYPES, WebhookDispatcher,
@@ -152,7 +155,7 @@ function normalizeAccountInput(body: unknown) {
 const roleSchema = z.object({ name: z.string().trim().min(1).max(60), roleType: z.enum(['MEMBER', 'AI']),
   description: z.string().trim().max(1000).default(''), permissions: z.array(z.string()).max(100), isDefault: z.boolean().optional() }).strict();
 
-export function createApplication(options?: { store?: Store; webhookDispatcher?: WebhookDispatcher; uploadDirectory?: string }) {
+export function createApplication(options?: { store?: Store; webhookDispatcher?: WebhookDispatcher; uploadDirectory?: string; memoryStore?: MemoryStore; memoryEngine?: MemoryEngine; memoryDirectory?: string }) {
   assertWebhookConfiguration();
   const store = options?.store ?? new Store(process.env.DATABASE_PATH ?? './data/dev.sqlite');
   store.initializeAdministrator({ username: process.env.INITIAL_ADMIN_USERNAME, password: process.env.INITIAL_ADMIN_PASSWORD });
@@ -288,6 +291,23 @@ export function createApplication(options?: { store?: Store; webhookDispatcher?:
   }
 
   app.get('/api/health', (_req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+  const resolveMemoryAi = (key: string): AiMemoryIdentity | null => {
+    const ai = store.robotByApiKey(key);
+    if (!ai?.projectId || store.getProject(ai.projectId)?.status !== 'ACTIVE') return null;
+    return { accountId: ai.id, projectId: ai.projectId, displayName: ai.displayName, permissions: ai.permissions ?? [] };
+  };
+  const memoryService = registerMemoryRoutes(app, { requireAdmin: requireUser(['ADMIN']), resolveAi: resolveMemoryAi,
+    directory: options?.memoryDirectory ?? process.env.MEMORY_DATA_PATH ?? './data/memory', store: options?.memoryStore, engine: options?.memoryEngine });
+  httpServer.on('close', () => memoryService.close());
+  app.post('/api/internal/memory/identity', (req, res, next) => {
+    try {
+      if (!secretMatches(bearer(req) ?? undefined, process.env.MEMORY_AI_AUTH_TOKEN)) throw new HttpError(401, '鉴权连接未授权', 'UNAUTHORIZED');
+      const { apiKey } = z.object({ apiKey: z.string().min(1).max(256) }).strict().parse(req.body);
+      const identity = resolveMemoryAi(apiKey);
+      if (!identity) throw new HttpError(401, 'AI API Key 无效', 'INVALID_API_KEY');
+      res.json({ identity });
+    } catch (error) { next(error); }
+  });
   registerFileRoutes({ app, store, storage: fileStorage, requireUser, requireRobot, requirePermission, assertTicketAccess });
 
   app.post('/api/auth/login', (req, res, next) => {
@@ -1044,7 +1064,9 @@ export function createApplication(options?: { store?: Store; webhookDispatcher?:
     });
   });
 
+  app.use(['/api/memory', '/api/admin/memory'], memoryErrorHandler);
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (error instanceof MemoryError) return res.status(error.status).json({ code: error.code, message: error.message });
     if (error instanceof FileError) return res.status(error.status).json({ code: error.code, message: error.message });
     if (error instanceof RoleError) return res.status(error.status).json({ code: error.code, message: error.message });
     if (error instanceof BusinessError) return res.status(409).json({ code: error.code, message: error.message });
@@ -1070,5 +1092,5 @@ export function createApplication(options?: { store?: Store; webhookDispatcher?:
   const fileCleanupInterval = setInterval(() => { void fileStorage.clean().catch(error => console.error('[files] cleanup failed', error)); }, 60000);
   fileCleanupInterval.unref();
 
-  return { app, httpServer, io, store, webhookDispatcher, fileStorage };
+  return { app, httpServer, io, store, webhookDispatcher, fileStorage, memoryService };
 }

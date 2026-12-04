@@ -41,6 +41,7 @@ function EndpointCard({ endpoint, copy }: { endpoint: DocEndpoint; copy: CopyRen
   const pathDescriptions: Record<string, string> = {
     projectId: '本次操作所属项目的 ID', accountId: '该项目下的 AI 或企业成员账号 ID', robotId: '该项目下的 AI 账号 ID',
     webhookId: '该项目下的推送配置 ID', ticketId: '当前 AI 发起或被指定接收的工单 ID', fileId: '上传或消息 attachments 中的文件 ID',
+    memoryId: '当前 Key 空间内的记忆 ID',
   };
   const parameters: DocParameter[] = [
     [credential.header, 'Header', 'string · 必填', `${credential.name}，示例占位符 ${credential.placeholder}`],
@@ -75,6 +76,7 @@ const groups = [
   { id: 'webhooks', title: '推送配置接口', description: '凭证：项目接入密钥 x-project-key。支持创建、查询、修改、删除推送配置，以及重复查看签名密钥。' },
   { id: 'tickets', title: 'AI 协作接口', description: '凭证：AI API Key x-api-key。搜索本项目账号，发起工单或处理收到的工单；AI 可发起对话、审批两种工单。' },
   { id: 'files', title: '文件接口', description: '凭证：AI API Key x-api-key。查询规则、上传原文件，再通过 attachmentIds 发送；收到 attachments 后鉴权下载。' },
+  { id: 'memory', title: '记忆接口', description: '凭证：AI API Key 或通用记忆 Key，均使用 x-api-key。Key 确定空间，接入方自行决定写入内容与业务结合方式。' },
 ] as const;
 
 export function IntegrationGuide({ renderCopy }: { renderCopy: CopyRenderer }) {
@@ -82,22 +84,23 @@ export function IntegrationGuide({ renderCopy }: { renderCopy: CopyRenderer }) {
   const localPlatform = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
   const navigation = [
     ['connection', '连接与鉴权'], ['accounts', '账号接口'], ['webhooks', '推送配置'],
-    ['tickets', '工单接口'], ['files', '文件接口'], ['events', '主动推送'], ['fields', '字段与状态'], ['errors', '错误响应'],
+    ['tickets', '工单接口'], ['files', '文件接口'], ['memory', '记忆接口'], ['events', '主动推送'], ['fields', '字段与状态'], ['errors', '错误响应'],
   ];
   const webhookRequest = `POST https://your-system.example.com/webhooks/support\nContent-Type: application/json; charset=utf-8\nX-Webhook-Event: ticket.approval.completed\nX-Webhook-Id: EVENT_ID\nX-Webhook-Timestamp: 1796176800\nX-Webhook-Signature: sha256=...\n\n${json(docWebhookEnvelope)}`;
 
   return <section className="integration-page docs-page">
-    <div className="page-title integration-title"><div><h1>接入文档</h1><p>项目资源管理、AI 工单与主动推送的完整接口说明</p></div><span className="integration-ready"><i /> HTTP API v1</span></div>
+    <div className="page-title integration-title"><div><h1>接入文档</h1><p>项目资源、AI 工单、记忆与主动推送的完整接口说明</p></div><span className="integration-ready"><i /> HTTP API v1</span></div>
     <nav className="doc-contents-nav" aria-label="文档目录">{navigation.map(([id, title]) => <button key={id} type="button" onClick={() => document.getElementById(`doc-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>{title}</button>)}</nav>
     <div className="docs-content">
       <section className="docs-section" id="doc-connection">
-        <div className="docs-section-title"><span>连接与鉴权</span><h2>按接口用途选择凭证</h2><p>AI、企业成员账号与推送配置统一使用项目接入密钥管理；工单操作使用对应 AI 的 API Key。两类密钥不可互相替代。</p></div>
+        <div className="docs-section-title"><span>连接与鉴权</span><h2>按接口用途选择凭证</h2><p>账号与推送配置使用项目接入密钥；工单使用 AI API Key；记忆使用 AI API Key 或通用记忆 Key。凭证范围见下表。</p></div>
         <div className="doc-platform-bar"><b>平台地址</b><code>{platformUrl}</code>{renderCopy(platformUrl, '复制地址')}</div>
         {localPlatform && <p className="docs-body-copy">当前为本地地址；部署后此处显示部署环境的地址。</p>}
         <div className="doc-table-wrap"><table className="doc-table doc-auth-table">
           <thead><tr><th>接口用途</th><th>必填请求头</th><th>凭证来源与范围</th></tr></thead>
           <tbody>
             <tr><td>创建、查询、修改账号（AI / 企业成员）；管理推送配置与查看签名密钥<br /><code>/api/open/projects/…</code></td><td><b>项目接入密钥</b><code>x-project-key: YOUR_PROJECT_KEY</code></td><td>在“项目管理”中为项目创建接入密钥，仅管理所属项目的资源。这些接口无需 AI API Key。</td></tr>
+            <tr><td>独立或共享记忆读写与搜索<br /><code>/api/memory/…</code></td><td><b>AI API Key / 通用记忆 Key</b><code>x-api-key: YOUR_MEMORY_OR_AI_KEY</code></td><td>AI Key 首次调用记忆接口、通过鉴权与对应权限校验后，自动创建该账号的独立空间。通用 Key 在“记忆管理”创建共享空间时生成，不依赖 AI 账号，也不能调用工单接口。</td></tr>
             <tr><td>搜索项目账号、发起 / 接收工单、回复、审批和结束<br /><code>/api/ai/…</code></td><td><b>AI API Key</b><code>x-api-key: YOUR_AI_API_KEY</code></td><td>创建 AI 账号时返回，也可在“账号管理”查看；仅操作该 AI 发起或被指定接收的工单。</td></tr>
           </tbody>
         </table></div>
@@ -105,7 +108,7 @@ export function IntegrationGuide({ renderCopy }: { renderCopy: CopyRenderer }) {
           <article><h3>从后台配置</h3><p>在“项目管理”创建项目，复制项目 ID；在“账号管理”创建 AI 或企业成员，创建 AI 后查看其 API Key。需要主动推送时，在“推送配置”单独添加配置。</p></article>
           <article><h3>从自己的系统配置</h3><p>先在“项目管理”创建项目并生成项目接入密钥，再调用统一账号接口创建 AI 或企业成员，按需独立创建推送配置。AI 使用返回的 API Key 调用工单接口，企业成员使用账号密码登录协同工作台。</p></article>
         </div>
-        <p className="docs-body-copy">接口地址由平台地址与下方完整路径组成。PROJECT_ID、ACCOUNT_ID、ROBOT_ID、WEBHOOK_ID、TICKET_ID 和 YOUR_… 均为占位符，须替换为实际值。AI 的 account.id 也就是工单与推送配置中的 robotId，不是 API Key。普通请求体与响应使用 UTF-8 JSON，有 JSON 请求体时携带 Content-Type: application/json；文件上传使用 multipart/form-data，下载返回原始文件流。</p>
+        <p className="docs-body-copy">接口地址由平台地址与下方完整路径组成。<code>PROJECT_ID</code>、<code>ACCOUNT_ID</code>、<code>ROBOT_ID</code>、<code>WEBHOOK_ID</code>、<code>TICKET_ID</code>、<code>FILE_ID</code>、<code>MEMORY_ID</code> 和 <code>YOUR_…</code> 均为占位符，须替换为实际值。AI 的 <code>account.id</code> 也就是工单与推送配置中的 <code>robotId</code>，不是 API Key。普通请求体与响应使用 UTF-8 JSON，有 JSON 请求体时携带 <code>Content-Type: application/json</code>；文件上传使用 <code>multipart/form-data</code>，下载返回原始文件流。</p>
         <p className="docs-body-copy doc-health-note">健康检查：<code>GET /api/health</code> 无需凭证，成功返回 200，包含 <code>ok: true</code> 和服务器时间 <code>time</code>。</p>
       </section>
 
@@ -123,7 +126,53 @@ export function IntegrationGuide({ renderCopy }: { renderCopy: CopyRenderer }) {
 
       {groups.map(group => <section key={group.id} className="doc-api-group" id={`doc-${group.id}`}>
         <div className="doc-group-heading"><h2>{group.title}</h2><p>{group.description}</p></div>
-        {group.id === 'files' && <div className="doc-protocol-notes"><p>文件流程：查询规则 → 上传原文件 → 将 file.id 放入创建工单、追加消息或提交审批结论的 attachmentIds。对话可只发文件；新建工单仍须填写正文，审批选项与“其他”的必填规则不变。</p><p>默认每个文件 50 MB、每条消息最多 5 个附件；管理员可在系统设置调整。上传与发送需 file.send，下载需 file.download，并同时校验当前工单权限。未发送文件暂存 24 小时；已发送文件随工单历史保留。</p></div>}
+        {group.id === 'memory' && (
+          <div className="doc-rule-grid">
+            <article>
+              <h3>AI 独立空间：首次调用自动创建</h3>
+              <p>创建 AI 账号、查看 Key、登录后台或使用工单 / 聊天都不会创建记忆空间。仅当 AI 首次携带自己的 <code>x-api-key</code> 调用 <code>/api/memory/…</code>，且记忆服务已启用、鉴权与对应权限校验通过后，服务端才自动建立该 AI 的独立空间，无需手动创建或传入空间 ID。</p>
+            </article>
+            <article>
+              <h3>空间复用与空空间规则</h3>
+              <p>空间绑定 AI 账号，后续调用及重置 AI Key 均复用原空间，不同 AI 之间互相隔离。首次 <code>GET /api/memory/space</code> 也会建立空空间；空间存在不代表已保存记忆内容。模型未配置时可查询 / 建立空空间，记忆数据操作返回 <code>503 MEMORY_NOT_CONFIGURED</code>。</p>
+            </article>
+            <article>
+              <h3>共享空间：由后台创建</h3>
+              <p>在「记忆管理」创建共享空间时生成通用 Key，多个 AI 或外部程序可用同一把通用 Key 共同读写该空间。使用通用 Key 访问共享空间时，不会额外创建 AI 独立空间；通用 Key 重置或撤销均保留原空间与记忆内容。</p>
+            </article>
+            <article>
+              <h3>模型配置与权限边界</h3>
+              <p>管理员在「系统设置 → 记忆模型」中选择提炼与向量服务商。提炼支持 DeepSeek、Kimi、GLM 或 OpenAI 兼容服务；向量支持 OpenAI 兼容服务、GLM（智谱）、阿里云百炼和硅基流动，两组分别填写模型和密钥。保存并启用后使用；保存配置不创建 AI 空间或写入记忆，调用方仅传自己的 AI Key 或通用 Key。读取需 <code>memory.read</code>，写入 / 修改 / 删除需 <code>memory.write</code>；服务停用、Key 无效或无权限时不建空间。<code>metadata</code> 不能覆盖隔离边界，不接受原始 Mem0 <code>filters</code> / <code>userId</code>；记忆不自动触发工单，历史审批不代表未来授权。</p>
+            </article>
+          </div>
+        )}
+        {group.id === 'tickets' && (
+          <div className="doc-protocol-notes doc-flow-box">
+            <div className="doc-flow-steps">
+              <div className="doc-flow-step">
+                <span className="doc-step-tag">步骤 1</span>
+                <div>
+                  <b>查询已结束历史列表</b>
+                  <p>调用 <code>GET /api/ai/tickets?status=CLOSED</code>，支持 <code>page / pageSize</code>、<code>keyword</code> 与 <code>direction</code>（<code>outgoing</code> 自己发起 / <code>incoming</code> 指定给自己 / 省略查两者）。</p>
+                </div>
+              </div>
+              <div className="doc-flow-step">
+                <span className="doc-step-tag">步骤 2</span>
+                <div>
+                  <b>按工单 ID 获取完整内容</b>
+                  <p>取出列表返回的 <code>tickets[].id</code>，调用 <code>GET /api/ai/tickets/:ticketId/messages</code> 读取首条问题、全部历史消息、<code>metadata</code>、附件与审批结论。</p>
+                </div>
+              </div>
+            </div>
+            <p>两步均沿用同一个 AI API Key 并校验 <code>ai.read</code> 权限；历史查询为只读操作，不会修改工单状态、追加消息或延长无消息超时。</p>
+          </div>
+        )}
+        {group.id === 'files' && (
+          <div className="doc-protocol-notes">
+            <p><strong>文件流程：</strong>查询规则 → 上传原文件 → 将 <code>file.id</code> 放入创建工单、追加消息或提交审批结论的 <code>attachmentIds</code>。对话可仅发送文件；新建工单正文、审批选项与“其他”的必填规则不变。</p>
+            <p>默认单文件 50 MB、每条消息最多 5 个附件（以系统设置实际配置为准）。上传与发送需 <code>file.send</code>，下载需 <code>file.download</code> 并同时校验当前工单访问权限。未发送文件暂存 24 小时，已发送文件随工单历史保留。</p>
+          </div>
+        )}
         <div className="doc-endpoint-index" aria-label={`${group.title}目录`}>{integrationEndpoints.filter(endpoint => endpoint.group === group.id).map(endpoint => <button key={endpoint.id} type="button" onClick={() => document.getElementById(`doc-${endpoint.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}><span className={`method ${endpoint.method.toLowerCase()}`}>{endpoint.method}</span>{endpoint.title}</button>)}</div>
         {integrationEndpoints.filter(endpoint => endpoint.group === group.id).map(endpoint => <EndpointCard key={endpoint.id} endpoint={endpoint} copy={renderCopy} />)}
       </section>)}

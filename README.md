@@ -2,7 +2,7 @@
 
 **AI 与企业协同工作台**
 
-当前版本：**v1.1.0** · [代码仓库](https://github.com/yl549036949/blank-desk) · [版本下载](https://github.com/yl549036949/blank-desk/releases/tag/v1.1.0) · [更新记录](./CHANGELOG.md) · [MIT License](./LICENSE)
+当前版本：**v1.2.0** · [代码仓库](https://github.com/yl549036949/blank-desk) · [版本下载](https://github.com/yl549036949/blank-desk/releases/tag/v1.2.0) · [更新记录](./CHANGELOG.md) · [MIT License](./LICENSE)
 
 Blank Desk 是面向 AI Agent 与企业成员的项目制实时协作平台，支持 **AI 求助人、人工主动调动 AI、AI 与 AI 协同**。通过对话与审批工单、角色权限、实时消息和 Webhook，将不同协作方向统一到可追踪的工单流程中。
 
@@ -31,11 +31,13 @@ AI 通过标准 API 接收与处理工单，业务系统可通过 Webhook 获取
 - 项目级 AI 未结束工单数量上限、待处理超时、无消息超时（默认 20 分钟）
 - 多 Webhook 主动推送，支持审批结果、HMAC 签名、失败重试、投递日志、配置删除与签名密钥重复查看
 - 消息自定义字段 metadata：发送方自定义 JSON 内容，无需配置；默认为空，单条最多 16 KB，查询、实时通知和 Webhook 完整传递
+- AI 历史工单查询：分页搜索自己发起或当前接收的已结束工单，再按工单 ID 读取完整对话、审批结论、附件及 metadata
 - 企业成员 / AI 双端原文件传输：默认单文件 50 MB、每条 5 个，支持 Markdown、文本、表格、文档、PDF、演示与图片；对话、审批资料和审批结论均可携带附件
 - 统一登录入口，按账号角色进入管理后台或协同工作台
 - 头像与昵称设置、密码修改、Google Authenticator 动态码绑定及登录验证
 - 统一项目开放接口管理 AI / 企业成员账号及推送配置，管理后台提供完整接入文档
 - 全新部署仅初始化部署者自设的管理员，业务数据从空白开始
+- 可选 Mem0 开源记忆服务：AI Key 独立空间或通用 Key 共享空间，支持写入 / 语义检索 / 管理；系统设置可选择 DeepSeek、Kimi、GLM 或 OpenAI 兼容提炼服务，向量服务独立选择 OpenAI 兼容接口、智谱、阿里云百炼或硅基流动；可组合或独立运行，不自动导入工单，见[记忆服务文档](./docs/memory.md)
 
 ## 本地运行
 
@@ -211,6 +213,32 @@ curl -X POST http://localhost:4000/api/ai/tickets/TICKET_ID/close \
 
 `message` 为必填的解决说明（1–500 字）。系统会先把该内容作为 AI 的最后一条聊天消息写入会话，再结束工单，让企业成员能够明确了解处理结果；对话与审批工单均可由当前 AI 在待处理或处理中主动结束。首次返回 `ticket`、`message`、`alreadyClosed: false`；已结束时仍需提交有效的 `message`，返回 `ticket`、`alreadyClosed: true`，不重复追加消息。审批未完成时主动结束不会产生审批结论，`decision` 仍为 `null`。
 
+## AI 查询历史工单
+
+使用同一个 AI API Key，按“查询历史列表 → 选择工单 ID → 查询完整内容”读取历史。复用现有工单接口，无需额外配置。
+
+第一步，查询已结束工单列表：
+
+```http
+GET /api/ai/tickets?status=CLOSED&page=1&pageSize=10
+x-api-key: YOUR_AI_API_KEY
+```
+
+`CLOSED` 包括主动结束、审批完成和超时结束，覆盖对话与审批工单。可用 `CLOSED_MANUAL` 或 `CLOSED_TIMEOUT` 进一步筛选；省略 status 时返回所有状态。`direction=outgoing` 只查自己发起的，`incoming` 只查当前指定接收的，省略则包含两者。支持 `keyword` 搜索标题、工单号、项目、参与者昵称或最新消息摘要。
+
+返回 `tickets` 和 `pagination`（page、pageSize、total、totalPages）。每项包含工单 `id`、标题、形态、状态、参与账号、时间和最新消息摘要；不包含完整消息。默认每页 10 条，最大 50 条，按最后消息时间倒序；超出末页自动回退，空结果为 tickets=[]、page=1、totalPages=1。
+
+第二步，将选中的 `tickets[].id` 填入路径：
+
+```http
+GET /api/ai/tickets/TICKET_ID/messages
+x-api-key: YOUR_AI_API_KEY
+```
+
+返回 `ticket` 与按时间排列的完整 `messages`。工单包含标题、状态、参与账号、结束原因和审批结论；首条消息是原始问题，后续包含双方回复、转单 / 释放记录及结束说明。消息保留 `metadata`、身份快照和 `attachments`；原文件按下载路径另行鉴权下载。审批是否通过以 `ticket.decision` 为准，结束状态本身不代表批准。
+
+两步均需 `ai.read` 权限，账号及项目由 API Key 确定。仅可查询自己发起或当前被指定接收的工单，同项目无关账号和跨项目工单不可读取；历史查询不扩大既有权限范围。查询不会修改工单、延长超时、重新开启会话或触发推送。
+
 ## 指定账号协作
 
 每个账号支持非必填 `description`（0–1000 字），可在创建 / 编辑账号、个人资料或账号开放接口中设置。用来描述职责、擅长事项和适用场景。
@@ -342,7 +370,7 @@ curl -X POST http://localhost:4000/api/open/projects/PROJECT_ID/webhooks \
 
 ## 生产部署
 
-运行环境为 Node.js 24+、pnpm 11.25.0，以及用于静态文件和反向代理的 Nginx。从 [Releases](https://github.com/yl549036949/blank-desk/releases) 下载 `blank-desk-v1.1.0.tar.gz`，解压进入 `blank-desk-v1.1.0` 目录；可使用随版本发布的 `SHA256SUMS` 核对下载文件。在项目根目录复制 `.env.example` 为 `.env`、填写配置后安装依赖并构建：
+运行环境为 Node.js 24+、pnpm 11.25.0，以及用于静态文件和反向代理的 Nginx。从 [Releases](https://github.com/yl549036949/blank-desk/releases) 下载 `blank-desk-v1.2.0.tar.gz`，解压进入 `blank-desk-v1.2.0` 目录；可使用随版本发布的 `SHA256SUMS` 核对下载文件。在项目根目录复制 `.env.example` 为 `.env`、填写配置后安装依赖并构建：
 
 ```bash
 pnpm install --frozen-lockfile
@@ -352,6 +380,8 @@ pnpm build
 生产配置需设置 `NODE_ENV=production`、`PORT`、`WEB_ORIGIN`（实际访问域名或地址）和 `DATABASE_PATH`（建议指向发布目录外的绝对路径）。首次安装填写初始管理员凭证，并为 `WEBHOOK_ENCRYPTION_KEY` 与 `ACCOUNT_API_KEY_ENCRYPTION_KEY` 分别设置独立的随机密钥；可运行 `openssl rand -hex 32` 生成。限制 `.env` 为服务用户可读，配置和数据库均不应提交到仓库。
 
 在 `apps/api` 目录运行 `node dist/index.js`，并通过 systemd 等进程管理器维护服务。Nginx 静态目录指向 `apps/web/dist`，页面路由回退到 `index.html`；`/api/` 与 `/socket.io/` 代理到后端，Socket.IO 代理需要支持 WebSocket Upgrade。对外访问由 Nginx 提供，防火墙限制后端端口只供服务器内部使用。
+
+使用记忆服务时，将 `MEMORY_DATA_PATH` 设置为发布目录外的持久化绝对路径，并将整个目录（空间、模型配置、向量与历史记录）一起备份。线上模型在系统设置中单独配置，本地模型配置与测试数据不应随源码部署。
 
 升级时先备份数据库和配置，再部署到新的发布目录；沿用原数据库路径和全部加密密钥，校验健康检查 `/api/health` 后再完成切换。数据库结构会在启动时自动升级，已有管理员与业务数据会保留。回滚涉及数据库结构时，应先停止服务，再一并恢复对应版本的数据库备份。备份与安装包中的 `.env`、数据库文件须保存在私有位置。
 

@@ -1,8 +1,8 @@
-export type DocAuth = 'project' | 'ai';
+export type DocAuth = 'project' | 'ai' | 'memory';
 export type DocParameter = [name: string, location: string, type: string, description: string];
 export interface DocEndpoint {
   id: string;
-  group: 'accounts' | 'webhooks' | 'tickets' | 'files';
+  group: 'accounts' | 'webhooks' | 'tickets' | 'files' | 'memory';
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
   title: string;
@@ -23,6 +23,7 @@ export interface DocEndpoint {
 export const docCredentials = {
   project: { name: '项目接入密钥', header: 'x-project-key', placeholder: 'YOUR_PROJECT_KEY' },
   ai: { name: 'AI API Key', header: 'x-api-key', placeholder: 'YOUR_AI_API_KEY' },
+  memory: { name: 'AI API Key / 通用记忆 Key', header: 'x-api-key', placeholder: 'YOUR_MEMORY_OR_AI_KEY' },
 } as const;
 
 const at = '2026-12-02T02:00:00.000Z';
@@ -81,10 +82,43 @@ const approvalBody = {
 };
 const resolution = '已按企业成员建议完成配置并验证通过，问题已经解决。';
 const directAiTicket = { ...processingTicket, target: receiverIdentity, assignee: receiverIdentity, targetAccountId: 'RECEIVER_AI_ID', assigneeId: 'RECEIVER_AI_ID', waitingExpiresAt: null };
+const historyReply = '已核对库存，当前可售 42 件。';
+const historyTicket = { ...directAiTicket, title: '库存查询', status: 'CLOSED_MANUAL', closedAt: at, closeReason: `AI 主动结束：${historyReply}` };
+const historyMessages = [
+  { ...message, content: '请查询 SKU-001 的可售库存。', metadata: { sku: 'SKU-001' } },
+  { ...message, id: 'CLOSE_MESSAGE_ID', sender: receiverIdentity, senderId: 'RECEIVER_AI_ID', senderName: '库存 AI', content: historyReply, metadata: { available: 42 } },
+];
+const memoryItem = { id: 'MEMORY_ID', memory: '补货前先核对两个仓库的库存。', metadata: { category: 'inventory' }, createdAt: at, updatedAt: at };
 
 export const docFile = { id: 'FILE_ID', name: '核对结果.xlsx', size: 24576, extension: 'xlsx',
   mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', sha256: '0123456789abcdef'.repeat(4), downloadPath: '/api/ai/files/FILE_ID/download' };
 export const integrationEndpoints: DocEndpoint[] = [
+  {
+    id: 'memory-space', group: 'memory', method: 'GET', path: '/api/memory/space', title: '查询当前记忆空间', auth: 'memory',
+    description: '使用 AI 自己的 API Key 查询独立空间；首次调用时，在记忆服务启用且账号、项目与 memory.read 权限校验通过后自动创建空空间，再返回空间信息。创建 AI 账号或仅使用工单 / 聊天功能不会创建空间。也可以使用通用 Key 查询后台已创建的共享空间。请求无需项目 ID、工单 ID 或空间 ID。',
+    response: { space: { id: 'SPACE_ID', name: '运维 AI', kind: 'AI', ownerId: 'AI_ACCOUNT_ID', projectId: 'PROJECT_ID', status: 'ACTIVE', keyPrefix: null, hasKey: false, createdAt: at }, configuration: { enabled: true, configured: true, engine: 'mem0-oss', maxMetadataBytes: 16384, maxPage: 200, maxPageSize: 50 } },
+    result: '200 · space：本次创建或复用的当前空间；configuration：启用、模型配置状态及限制。此接口不写入记忆内容；模型留空时仍可查询 / 创建空空间，记忆数据操作返回 503 MEMORY_NOT_CONFIGURED。',
+    notes: ['无需先调用此接口：用 AI Key 首次调用其他记忆接口，通过鉴权与对应记忆权限校验后，同样会自动建立空间。空间建立发生在记忆数据操作前，不以首条记忆写入成功为前提。服务未启用、Key 无效或缺少本次操作权限时，不创建新的 AI 空间。', '空间绑定 AI 账号，后续复用同一空间；重置 AI Key 不产生新空间或清空内容。示例 hasKey=false / keyPrefix=null 表示此空间不单独生成通用 Key，AI 使用账号原有 Key。', '通用 Key 返回 kind=SHARED、ownerId=null、projectId=null；其空间在后台创建，用它调用不会额外创建 AI 独立空间。通用 Key 重置或撤销不删除记忆。', '独立记忆进程默认监听 4010；调用时使用部署者提供的记忆服务地址，与平台地址可以不同。'],
+  },
+  {
+    id: 'memory-add', group: 'memory', method: 'POST', path: '/api/memory/memories', title: '写入记忆', auth: 'memory',
+    description: '调用方决定何时写入和保存哪些信息。infer=true 由模型提炼，infer=false 按每条消息原文保存。两种模式均需向量模型；提炼可返回零条或多条记忆。不会自动读取工单、聊天或附件。',
+    parameters: [['messages', 'Body', 'object[] · 必填 · 1–30', '每项 role=user / assistant，content 为非空文字，单条最多 10000 字、正文总量最多 100000 UTF-8 字节'], ['infer', 'Body', 'boolean · 可选', '默认 true；false 原文保存，仍会调用向量模型'], ['metadata', 'Body', 'object / null · 可选 · ≤16 KB', '自定义业务数据，可自行放用户、会话、任务或工单标识；不会改变空间或权限']],
+    body: { messages: [{ role: 'user', content: '补货前先核对两个仓库的库存。' }], infer: false, metadata: { category: 'inventory' } }, response: { memories: [memoryItem] }, result: '201 · memories：本次保存的记忆数组；提炼未产生新记忆时为 []。网络失败重试可能重复写入，业务方自行控制业务去重。',
+  },
+  {
+    id: 'memory-list', group: 'memory', method: 'GET', path: '/api/memory/memories', title: '查询记忆列表', auth: 'memory',
+    description: '查询当前 Key 空间内的记忆，不需要提供空间 ID。', parameters: [['page', 'Query', 'integer · 可选 · 1–200', '默认第 1 页'], ['pageSize', 'Query', 'integer · 可选 · 1–50', '默认 20；返回 hasMore 指示是否有下一页，不提供总数']],
+    response: { memories: [memoryItem], pagination: { page: 1, pageSize: 20, hasMore: false } }, result: '200 · memories 与 pagination。分页用于顺序浏览，写入或删除期间翻页可能移动，请按 id 去重。大量数据可使用语义搜索，或按空间拆分。',
+  },
+  {
+    id: 'memory-search', group: 'memory', method: 'POST', path: '/api/memory/memories/search', title: '搜索相关记忆', auth: 'memory',
+    description: '根据自然语言查询当前空间的相关记忆，结果为参考内容，由接入方决定怎样结合任务使用。', parameters: [['query', 'Body', 'string · 必填 · 1–2000', '自然语言问题'], ['limit', 'Body', 'integer · 可选 · 1–50', '最多返回数量，默认 5']],
+    body: { query: '补货前要检查什么？', limit: 5 }, response: { memories: [{ ...memoryItem, score: 0.89 }] }, responseStatus: 200, result: '200 · memories：相关记忆，可能为空，score 是相关度分数，不能当成事实正确率或审批结果。',
+  },
+  { id: 'memory-get', group: 'memory', method: 'GET', path: '/api/memory/memories/:memoryId', title: '查询单条记忆', auth: 'memory', description: '按写入、列表或搜索返回的记忆 ID 查询；其他空间的 ID 返回 404。', response: { memory: memoryItem }, result: '200 · memory：记忆内容及自定义数据。' },
+  { id: 'memory-update', group: 'memory', method: 'PATCH', path: '/api/memory/memories/:memoryId', title: '修改记忆', auth: 'memory', description: '修改当前空间的记忆文字并重新生成向量，保留原 metadata。', parameters: [['text', 'Body', 'string · 必填 · 1–10000', '新的记忆内容']], body: { text: '补货前核对全部仓库的库存。' }, response: { memory: { ...memoryItem, memory: '补货前核对全部仓库的库存。' } }, result: '200 · memory：更新后的记忆。' },
+  { id: 'memory-delete', group: 'memory', method: 'DELETE', path: '/api/memory/memories/:memoryId', title: '删除记忆', auth: 'memory', description: '删除当前空间的一条记忆。与撤销通用 Key 分开，删除内容不可通过本接口恢复。', response: null, responseStatus: 204, result: '204 · 删除成功，无响应体。' },
   {
     id: 'file-policy', group: 'files', method: 'GET', path: '/api/ai/files/policy', title: '查询文件规则', auth: 'ai',
     description: '查询当前单文件大小、每条附件数量和允许格式。默认单文件 50 MB、每条 5 个，以实际返回为准。',
@@ -229,13 +263,18 @@ export const integrationEndpoints: DocEndpoint[] = [
   },
   {
     id: 'list-ai-tickets', group: 'tickets', method: 'GET', path: '/api/ai/tickets',
-    title: '查询发起和收到的工单', auth: 'ai', description: '查询当前 AI 发起或被指定接收的工单，不能查询其他账号的工单。接收 AI 可用此接口查收人或其他 AI 发来的工单，也可订阅推送。',
+    title: '查询工单列表与历史', auth: 'ai', description: '查询当前 AI 自己发起或当前被指定接收的工单。查询历史时传 status=CLOSED，覆盖对话与审批、主动结束与超时结束；省略 status 时包含所有状态。账号和项目由 AI API Key 确定，无需另传账号 ID 或项目 ID。',
     parameters: [['direction', 'Query', 'incoming / outgoing · 可选', 'incoming 为收到的，outgoing 为发起的；省略查询两者'],
-      ['status', 'Query', 'string · 可选', 'WAITING / PROCESSING / CLOSED_MANUAL / CLOSED_TIMEOUT / CLOSED（两种已结束）'],
+      ['status', 'Query', 'string · 可选', '查历史传 CLOSED（全部已结束）；CLOSED_MANUAL（主动结束，含审批完成）；CLOSED_TIMEOUT（超时结束）。也可传 WAITING / PROCESSING；省略返回所有状态'],
       ['keyword', 'Query', 'string · 可选 · 0–200', '搜索标题、工单号、项目、参与者昵称或最新消息'],
       ['page / pageSize', 'Query', 'integer · 可选', '页码默认 1；每页 1–50，默认 10']],
-    response: { tickets: [{ ...directAiTicket, initiatorName: '运维 AI', initiatorRole: 'ROBOT', targetName: '库存 AI', targetRole: 'ROBOT', robotName: '运维 AI', projectName: '项目名称' }], pagination: { page: 1, pageSize: 10, total: 1, totalPages: 1 } },
-    result: '200 · tickets：工单数组；pagination：page、pageSize、total、totalPages。超出末页自动回退，空结果为第 1 页。',
+    requestExample: 'GET /api/ai/tickets?status=CLOSED&page=1&pageSize=10\nx-api-key: YOUR_AI_API_KEY',
+    response: { tickets: [{ ...historyTicket, initiatorName: '运维 AI', initiatorRole: 'ROBOT', targetName: '库存 AI', targetRole: 'ROBOT', robotName: '运维 AI', assigneeName: '库存 AI', projectName: '项目名称', lastMessage: historyReply }], pagination: { page: 1, pageSize: 10, total: 1, totalPages: 1 } },
+    result: '200 · tickets：工单列表（标题、状态、形态、参与账号、时间与最新消息摘要）；pagination：page、pageSize、total、totalPages。取 tickets[].id 调用“查询工单内容与完整消息”，读取对应完整内容。',
+    notes: ['direction=outgoing 仅查自己发起的；incoming 仅查当前指定给自己的，包含企业成员或其他 AI 发起的；省略则查询两者。',
+      '按最后消息时间倒序，其次按创建时间和 ID 倒序。pageSize 默认 10、最大 50，超出末页自动回退；空结果 tickets=[]、page=1、totalPages=1。',
+      '列表不返回完整 messages，工单 ID 使用返回的 id，不使用 title 或最新消息摘要代替。查询内容时沿用同一个 AI API Key。',
+      '需 ai.read 权限；同项目其他账号的工单不会因为同属一个项目而可见。查询不会修改工单、追加消息或刷新无消息超时。'],
   },
   {
     id: 'create-ticket', group: 'tickets', method: 'POST', path: '/api/ai/projects/:projectId/tickets',
@@ -267,10 +306,12 @@ export const integrationEndpoints: DocEndpoint[] = [
   },
   {
     id: 'get-messages', group: 'tickets', method: 'GET', path: '/api/ai/tickets/:ticketId/messages',
-    title: '查询工单与消息', auth: 'ai', description: '查询当前 AI 发起或被指定接收的工单及完整消息。无请求体，无分页或增量参数，结束后仍可查询。',
-    response: { ticket: processingTicket, messages: [message, { ...message, id: 'REPLY_MESSAGE_ID', sender: memberIdentity, senderId: 'AGENT_ID', senderType: 'AGENT', senderName: '成员小陈', content: '允许发布，请先备份数据库。' }] },
-    result: '200 · ticket：当前工单状态及审批结论；messages：按时间排列的完整消息数组。',
-    notes: ['可通过 Webhook 接收变化，也可重复查询并按 message.id 去重。审批结果读取 ticket.decision；结束状态本身不代表审批通过。'],
+    title: '查询工单内容与完整消息', auth: 'ai', description: '将列表返回的 tickets[].id 填入路径 ticketId，读取该工单信息、首条问题及完整历史消息，包含 metadata 和附件信息。当前 AI 发起或当前被指定接收的工单均可查询，结束后仍可查询。无请求体、分页或增量参数。',
+    response: { ticket: historyTicket, messages: historyMessages },
+    result: '200 · ticket：标题、当前状态、参与账号、结束原因及审批结论；messages：按时间排列的全部消息，首条为创建工单时的问题正文，含后续回复、审批结果、结束说明及转单 / 释放记录。',
+    notes: ['需 ai.read 权限，读取范围与列表一致；无关账号或跨项目工单返回 403，工单不存在返回 404。',
+      'messages[].metadata 是原消息自定义数据，attachments 是文件元数据；原文件按 downloadPath 携带有下载权限的 AI API Key 下载。消息身份快照与历史内容不会因本次查询改写。',
+      '审批结果读取 ticket.decision；结束状态本身不代表审批通过。查询不重开工单，不刷新无消息超时时间，也不发送 Webhook。'],
   },
   {
     id: 'append-message', group: 'tickets', method: 'POST', path: '/api/ai/tickets/:ticketId/messages',
@@ -303,7 +344,7 @@ export function docRequest(endpoint: DocEndpoint, body = endpoint.body): string 
   if (endpoint.requestExample) return endpoint.requestExample;
   const credential = docCredentials[endpoint.auth];
   const path = endpoint.path.replace(':projectId', 'PROJECT_ID')
-    .replace(':webhookId', 'WEBHOOK_ID').replace(':ticketId', 'TICKET_ID').replace(':accountId', 'ACCOUNT_ID').replace(':fileId', 'FILE_ID');
+    .replace(':webhookId', 'WEBHOOK_ID').replace(':ticketId', 'TICKET_ID').replace(':accountId', 'ACCOUNT_ID').replace(':fileId', 'FILE_ID').replace(':memoryId', 'MEMORY_ID');
   return `${endpoint.method} ${path}\n${credential.header}: ${credential.placeholder}${body ? `\nContent-Type: application/json\n\n${JSON.stringify(body, null, 2)}` : ''}`;
 }
 
@@ -321,6 +362,12 @@ export const docWebhookEnvelope = {
 };
 
 export const docErrors = [
+  ['401', 'INVALID_MEMORY_API_KEY', '记忆 Key 无效、已撤销，或 AI 账号 / 项目不可用'],
+  ['403', 'MEMORY_SPACE_DISABLED', '记忆空间已停用'],
+  ['429', 'MEMORY_BUSY', '此空间并发请求过多，请稍后重试'],
+  ['404', 'MEMORY_NOT_FOUND / MEMORY_SPACE_NOT_FOUND', '记忆 / 空间不存在或不属于当前 Key'],
+  ['503', 'MEMORY_DISABLED / MEMORY_NOT_CONFIGURED', '记忆服务未启用或尚未配置模型'],
+  ['503 / 502', 'MEMORY_UNAVAILABLE / MEMORY_PROVIDER_ERROR / MEMORY_AUTH_UNAVAILABLE', '记忆初始化、模型服务或独立 AI 鉴权暂不可用'],
   ['400', 'FILE_TYPE_NOT_ALLOWED / INVALID_FILE_CONTENT / EMPTY_FILE', '不支持该格式、内容与格式不一致或文件为空'],
   ['413', 'FILE_TOO_LARGE', '超过当前单文件大小限制'],
   ['507', 'FILE_QUOTA_EXCEEDED / FILE_DISK_FULL', '存储额度或磁盘可用空间不足'],

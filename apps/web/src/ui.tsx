@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ButtonHTMLAttributes } from 'react';
 
 export type IconName =
+  | 'memory'
   | 'overview'
   | 'projects'
   | 'accounts'
@@ -46,6 +47,8 @@ export function Icon({ name, size = 16, className }: { name: IconName; size?: nu
   };
 
   switch (name) {
+    case 'memory':
+      return <svg {...common}><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7" /></svg>;
     case 'info':
       return <svg {...common}><circle cx="12" cy="12" r="9" /><path d="M12 11v6M12 7h.01" /></svg>;
     case 'paperclip':

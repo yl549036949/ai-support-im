@@ -1,0 +1,20 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { remoteAiResolver } from './ai-auth.js';
+afterEach(() => vi.unstubAllEnvs());
+it('uses a protected fixed AI identity connection and fails closed without caching or following redirects', async () => {
+  const identity = { accountId: randomUUID(), projectId: randomUUID(), displayName: '独立 AI', permissions: ['memory.read'] };
+  const call = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ identity })));
+  vi.stubEnv('MEMORY_AI_AUTH_URL', ''); vi.stubEnv('MEMORY_AI_AUTH_TOKEN', '');
+  const resolve = remoteAiResolver(call);
+  expect(await resolve('ai-example')).toBeNull(); expect(call).not.toHaveBeenCalled();
+  vi.stubEnv('MEMORY_AI_AUTH_URL', 'http://untrusted.example.com/auth'); vi.stubEnv('MEMORY_AI_AUTH_TOKEN', 'private-auth-secret');
+  await expect(resolve('ai-example')).rejects.toMatchObject({ code: 'MEMORY_AUTH_UNAVAILABLE' }); expect(call).not.toHaveBeenCalled();
+  vi.stubEnv('MEMORY_AI_AUTH_URL', 'https://blank.example.com/api/internal/memory/identity');
+  expect(await resolve('ai-example')).toEqual(identity);
+  expect(call.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error', headers: { Authorization: 'Bearer private-auth-secret' }, body: JSON.stringify({ apiKey: 'ai-example' }) });
+  call.mockResolvedValueOnce(new Response('{}', { status: 401 })); expect(await resolve('ai-example')).toBeNull();
+  call.mockResolvedValueOnce(new Response('provider-secret', { status: 500 })); await expect(resolve('ai-example')).rejects.toMatchObject({ message: 'AI 鉴权服务暂不可用' });
+  call.mockResolvedValueOnce(new Response('{"identity":{"accountId":"spoof"}}')); await expect(resolve('ai-example')).rejects.toMatchObject({ code: 'MEMORY_AUTH_UNAVAILABLE' });
+  expect(call).toHaveBeenCalledTimes(4);
+});

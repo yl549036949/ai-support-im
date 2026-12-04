@@ -151,7 +151,7 @@ export class WebhookDispatcher {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          'User-Agent': 'Blank-Desk-Webhook/1.1.0',
+          'User-Agent': 'Blank-Desk-Webhook/1.2.0',
           'X-Webhook-Event': event.eventType,
           'X-Webhook-Id': event.id,
           'X-Webhook-Timestamp': timestamp,

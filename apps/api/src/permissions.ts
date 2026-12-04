@@ -15,6 +15,7 @@ const ai = [
   ['approval.create.public', '发起审批：公共企业成员'], ['approval.create.member', '发起审批：指定企业成员'], ['approval.create.ai', '发起审批：指定 AI'],
   ['chat.receive', '接收对话工单'], ['approval.receive', '接收审批工单'], ['ai.read', '查询自身工单与消息'],
   ['ai.reply', '回复对话消息'], ['ai.context', '补充发起的审批信息'], ['ai.decide', '提交接收的审批结论'], ['ai.close', '主动结束工单'],
+  ['memory.read', '查询记忆'], ['memory.write', '写入、修改与删除记忆'],
   ['file.send', '发送文件'], ['file.download', '下载文件'],
 ] as const;
 export const permissionCatalog = [
@@ -30,7 +31,7 @@ export function normalizePermissions(type: RoleType, input: string[]): string[] 
     if ([...result].some(key => !['public.read', 'history.read'].includes(key))) result.add('ticket.read');
     if (result.has('history.read')) result.add('ticket.read');
     if (result.has('approval.decide')) result.add('approval.accept');
-  } else if (input.some(key => !key.startsWith('directory.'))) result.add('ai.read');
+  } else if (input.some(key => !key.startsWith('directory.') && !key.startsWith('memory.'))) result.add('ai.read');
   return allowed.filter(key => result.has(key));
 }
 export function hasPermission(account: Account, key: string): boolean {

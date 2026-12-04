@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { api, ApiError, auth, login } from './api';
 import { AccountSettings, Avatar, AvatarInput } from './AccountSettings';
@@ -13,6 +13,9 @@ import { RoleSettings, RoleField } from './RoleSettings';
 import { hasPermission } from './permissions';
 import { Button, Icon, SelectField, type IconName } from './ui';
 import type { Account, AccountProfile, DirectoryAccount, PermissionRole, PermissionDefinition, Message, Project, ProjectAccessKey, ProjectWebhook, Ticket, TicketPage, WebhookDelivery, WebhookEventType } from './types';
+
+const MemoryManagement = lazy(() => import('./MemoryManagement').then(module => ({ default: module.MemoryManagement })));
+const MemorySettings = lazy(() => import('./MemorySettings').then(module => ({ default: module.MemorySettings })));
 
 const statusText: Record<Ticket['status'], string> = {
   WAITING: '待处理',
@@ -883,7 +886,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
   const [hasLoadedData, setHasLoadedData] = useState(false);
   const projectDataRequest = useRef(0);
   const [collapsed, setCollapsed] = useState(false);
-  const [section, setSection] = useState<'overview' | 'projects' | 'accounts' | 'integration' | 'tickets' | 'webhooks' | 'settings' | 'roles'>('overview');
+  const [section, setSection] = useState<'overview' | 'projects' | 'accounts' | 'integration' | 'tickets' | 'webhooks' | 'settings' | 'roles' | 'memory'>('overview');
   const [permissionRoles, setPermissionRoles] = useState<PermissionRole[]>([]);
   const [roleCatalog, setRoleCatalog] = useState<PermissionDefinition[]>([]);
   const loadRoles = useCallback(async () => {
@@ -1233,6 +1236,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
     { key: 'accounts', icon: 'accounts', label: '账号管理' },
     { key: 'roles', icon: 'key', label: '角色设置' },
     { key: 'webhooks', icon: 'webhook', label: '推送配置' },
+    { key: 'memory', icon: 'memory', label: '记忆管理' },
     { key: 'integration', icon: 'docs', label: '接入文档' },
     { key: 'settings', icon: 'settings', label: '系统设置' },
   ];
@@ -1244,6 +1248,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
     roles: '角色设置',
     tickets: '工单记录',
     webhooks: '推送配置',
+    memory: '记忆管理',
     integration: '接入文档',
     settings: '系统设置',
   } as const;
@@ -1262,7 +1267,7 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
         </div>
         <nav aria-label="后台导航">
           {navItems.map(item => (
-            <button type="button" key={item.key} className={section === item.key ? 'active' : ''} onClick={() => setSection(item.key)} title={item.label}>
+            <button type="button" key={item.key} className={section === item.key ? 'active' : ''} aria-current={section === item.key ? 'page' : undefined} onClick={() => setSection(item.key)} title={item.label}>
               <Icon name={item.icon} size={17} />
               <span>{item.label}</span>
             </button>
@@ -1484,14 +1489,16 @@ function AdminConsole({ account, onLogout, onUpdate }: { account: Account; onLog
           )}
 
           {section === 'integration' && <IntegrationGuide renderCopy={(value, label) => <CopyButton value={value} onCopy={show} label={label} />} />}
+          {section === 'memory' && <Suspense fallback={<div className="panel"><div className="loading" role="status">正在加载记忆管理…</div></div>}><MemoryManagement projects={projects} copy={value => <CopyButton value={value} onCopy={show} />} /></Suspense>}
           {section === 'roles' && <><div className="page-title"><div><h1>角色设置</h1><p>按角色类型配置业务权限，所有项目复用，项目数据仍独立隔离</p></div></div><RoleSettings roles={permissionRoles} catalog={roleCatalog} onReload={loadRoles} /></>}
           {section === 'settings' && (
             <section>
               <div className="page-title">
-                <div><h1>系统设置</h1><p>管理管理员资料与安全验证，配置文件传输限制与允许格式</p></div>
+                <div><h1>系统设置</h1><p>管理管理员资料与安全验证、记忆模型和文件传输设置</p></div>
               </div>
               <div className="panel settings-panel">
                 <AccountSettings key={account.id} account={account} onUpdate={onUpdate} />
+                <Suspense fallback={<section className="settings-card memory-model-settings"><div className="loading compact" role="status">正在加载记忆模型设置…</div></section>}><MemorySettings /></Suspense>
                 <FileSettings />
               </div>
             </section>
