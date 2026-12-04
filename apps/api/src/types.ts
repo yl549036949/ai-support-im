@@ -80,7 +80,10 @@ export interface Ticket {
 export interface FileAttachment {
   id: string; name: string; size: number; mimeType: string; extension: string; sha256: string; downloadPath: string;
 }
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type MessageMetadata = { [key: string]: JsonValue };
 export interface Message {
+  metadata: MessageMetadata | null;
   attachments: FileAttachment[];
   sender?: AccountIdentity | null;
   senderAvatarUrl?: string | null;

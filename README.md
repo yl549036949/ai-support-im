@@ -2,7 +2,7 @@
 
 **AI 与企业协同工作台**
 
-当前版本：**v1.0.0** · [代码仓库](https://github.com/yl549036949/blank-desk) · [版本下载](https://github.com/yl549036949/blank-desk/releases/tag/v1.0.0) · [更新记录](./CHANGELOG.md) · [MIT License](./LICENSE)
+当前版本：**v1.1.0** · [代码仓库](https://github.com/yl549036949/blank-desk) · [版本下载](https://github.com/yl549036949/blank-desk/releases/tag/v1.1.0) · [更新记录](./CHANGELOG.md) · [MIT License](./LICENSE)
 
 Blank Desk 是面向 AI Agent 与企业成员的项目制实时协作平台，支持 **AI 求助人、人工主动调动 AI、AI 与 AI 协同**。通过对话与审批工单、角色权限、实时消息和 Webhook，将不同协作方向统一到可追踪的工单流程中。
 
@@ -30,6 +30,7 @@ AI 通过标准 API 接收与处理工单，业务系统可通过 Webhook 获取
 - 转单支持同项目企业成员或 AI；指定 / 转单标识、释放回公共待处理；企业成员主动结束，AI 必填解决说明后主动结束
 - 项目级 AI 未结束工单数量上限、待处理超时、无消息超时（默认 20 分钟）
 - 多 Webhook 主动推送，支持审批结果、HMAC 签名、失败重试、投递日志、配置删除与签名密钥重复查看
+- 消息自定义字段 metadata：发送方自定义 JSON 内容，无需配置；默认为空，单条最多 16 KB，查询、实时通知和 Webhook 完整传递
 - 企业成员 / AI 双端原文件传输：默认单文件 50 MB、每条 5 个，支持 Markdown、文本、表格、文档、PDF、演示与图片；对话、审批资料和审批结论均可携带附件
 - 统一登录入口，按账号角色进入管理后台或协同工作台
 - 头像与昵称设置、密码修改、Google Authenticator 动态码绑定及登录验证
@@ -133,6 +134,29 @@ API 生产构建会清理旧产物，仅编译运行时代码；测试用例和�
 项目接入密钥和 AI API Key 不能互相替代。创建账号及推送配置只需项目接入密钥，无需先取得 AI API Key；只有创建 AI 账号成功时会返回 AI API Key。可选的 `robotId` 是本项目 AI 的账号 ID（`account.id`），不是密钥。
 
 Webhook 的 `signingSecret` 是第三种用途不同的密钥，用于接收方验证推送签名，不用于调用上述接口。创建配置时返回，之后可在后台“推送配置”的“密钥”操作或签名密钥查看接口中重复获取。
+
+## 消息自定义字段
+
+创建工单、追加消息、提交审批结论及 AI 结束说明都可附带可选的 `metadata`。它是本条消息的 JSON 对象，字段名称与值由发送方决定，接收方按双方约定处理，无需在后台创建字段或增加配置。例如创建指定 AI 工单：
+
+```json
+{
+  "title": "查询库存",
+  "content": "请帮我查询这个商品的库存。",
+  "targetAccountId": "RECEIVER_AI_ID",
+  "metadata": {
+    "action": "query_inventory",
+    "sku": "SKU-001",
+    "warehouseId": "WH-01"
+  }
+}
+```
+
+`metadata` 内可使用字符串、数字、布尔值、null、数组和嵌套对象；不单独限制字段数量，按序列化后的 JSON 计算 UTF-8 大小，最多 **16384 字节（16 KB）**。超限或顶层不是 JSON 对象时返回 `400 VALIDATION_ERROR`，不会截断或静默删除自定义字段；省略或传 null 时保存为 null，空对象 `{}` 也合法。
+
+数据保存在对应消息的 `message.metadata`，历史查询、实时消息及含消息的 Webhook 原样携带；Webhook 中的位置为 `data.message.metadata`。旧消息返回 null，升级前已生成的推送或幂等响应可能不含该字段，接收方按空值处理。每条消息独立提供，不从上一条自动继承。
+
+正文、附件、审批选项和结束说明的现有规则保持不变，metadata 不能单独替代必填内容，也不改变账号权限、工单状态或正式审批结论。接收程序负责决定执行哪些业务，并按 `message.id` 去重；幂等键会检查 metadata，相同键不能提交不同内容。查询历史或收到重复推送不表示新请求。
 
 ## 文件传输
 
@@ -318,7 +342,7 @@ curl -X POST http://localhost:4000/api/open/projects/PROJECT_ID/webhooks \
 
 ## 生产部署
 
-运行环境为 Node.js 24+、pnpm 11.25.0，以及用于静态文件和反向代理的 Nginx。从 [Releases](https://github.com/yl549036949/blank-desk/releases) 下载 `blank-desk-v1.0.0.tar.gz`，解压进入 `blank-desk-v1.0.0` 目录；可使用随版本发布的 `SHA256SUMS` 核对下载文件。在项目根目录复制 `.env.example` 为 `.env`、填写配置后安装依赖并构建：
+运行环境为 Node.js 24+、pnpm 11.25.0，以及用于静态文件和反向代理的 Nginx。从 [Releases](https://github.com/yl549036949/blank-desk/releases) 下载 `blank-desk-v1.1.0.tar.gz`，解压进入 `blank-desk-v1.1.0` 目录；可使用随版本发布的 `SHA256SUMS` 核对下载文件。在项目根目录复制 `.env.example` 为 `.env`、填写配置后安装依赖并构建：
 
 ```bash
 pnpm install --frozen-lockfile

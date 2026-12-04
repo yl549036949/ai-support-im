@@ -42,11 +42,14 @@ export interface Ticket {
   projectName?: string; robotName?: string; assigneeName?: string | null; lastMessage?: string | null;
 }
 export interface Message {
+  metadata?: { [key: string]: JsonValue } | null;
   attachments?: FileAttachment[];
   senderAvatarUrl?: string | null; senderAvatarColor?: string;
   id: string; ticketId: string; senderId: string; senderType: 'ROBOT' | 'AGENT' | 'SYSTEM';
   senderName: string; content: string; createdAt: string;
 }
+
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 export interface FileAttachment { id: string; name: string; size: number; mimeType: string; extension: string; sha256: string; downloadPath: string }
 export interface FilePolicy { maxFileSizeMb: number; maxFilesPerMessage: number; allowedExtensions: string[]; formats: { extension: string; label: string; mimeType: string }[] }

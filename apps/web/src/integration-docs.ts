@@ -26,6 +26,7 @@ export const docCredentials = {
 } as const;
 
 const at = '2026-12-02T02:00:00.000Z';
+const metadataParameter: DocParameter = ['metadata', 'Body', 'object / null · 可选 · ≤16 KB', '本条消息的自定义 JSON 对象，字段名与内容由发送方定义，无需配置；不限制字段个数，序列化后 UTF-8 最多 16384 字节'];
 const aiRole = { id: 'AI_ROLE_ID', name: '默认 AI 角色', roleType: 'AI', description: '' };
 const memberRole = { id: 'MEMBER_ROLE_ID', name: '业务审批员', roleType: 'MEMBER', description: '负责业务审批与异常核验' };
 const robot = {
@@ -68,6 +69,7 @@ const ticket = {
   closedAt: null, closeReason: null, lastMessageAt: at, createdAt: at,
 };
 const message = {
+  metadata: null,
   attachments: [],
   sender: aiIdentity,
   id: 'MESSAGE_ID', ticketId: 'TICKET_ID', senderId: 'ROBOT_ID', senderType: 'ROBOT',
@@ -241,6 +243,7 @@ export const integrationEndpoints: DocEndpoint[] = [
     parameters: [
       ['title', 'Body', 'string · 必填 · 1–120', '工单标题 / 问题摘要'],
       ['content', 'Body', 'string · 必填 · 1–10000', '第一条消息正文：需要企业成员了解的问题详情和相关信息'],
+      metadataParameter,
       ['type', 'Body', 'CHAT / APPROVAL · 可选', '默认 CHAT 对话工单；APPROVAL 为审批工单'],
       ['targetAccountId', 'Body', 'UUID · 可选', '账号搜索返回的 id；同项目正常企业成员或其他 AI，不能指定自己、管理员或不可用账号'],
       ['options', 'Body', 'string[] · 审批必填', '2–10 个不重复业务选项，每项 1–200 字；系统在末尾补充唯一的“其他”。CHAT 不接受此字段'],
@@ -253,6 +256,8 @@ export const integrationEndpoints: DocEndpoint[] = [
       { label: '审批工单', body: approvalBody, response: { ticket: { ...ticket, type: 'APPROVAL', options: [...approvalBody.options, '其他'] }, message } },
       { label: '指定 AI 对话', body: { title: ticket.title, content: message.content, targetAccountId: 'RECEIVER_AI_ID' }, response: { ticket: directAiTicket, message } },
       { label: '指定 AI 审批', body: { ...approvalBody, targetAccountId: 'RECEIVER_AI_ID' }, response: { ticket: { ...directAiTicket, type: 'APPROVAL', options: [...approvalBody.options, '其他'] }, message } },
+      { label: '携带自定义字段', body: { title: '查询库存', content: '请查询商品库存。', targetAccountId: 'RECEIVER_AI_ID', metadata: { action: 'query_inventory', sku: 'SKU-001', warehouseId: 'WH-01' } },
+        response: { ticket: { ...directAiTicket, title: '查询库存' }, message: { ...message, content: '请查询商品库存。', metadata: { action: 'query_inventory', sku: 'SKU-001', warehouseId: 'WH-01' } } } },
     ],
     notes: [
       'AI 发起工单需具备对应形态及目标范围的权限；指定接收账号必须开启接收 / 开始处理该形态工单的权限。目录 capabilities 反映可接收类型，最终以请求时服务端校验为准。',
@@ -270,14 +275,14 @@ export const integrationEndpoints: DocEndpoint[] = [
   {
     id: 'append-message', group: 'tickets', method: 'POST', path: '/api/ai/tickets/:ticketId/messages',
     title: '追加 AI 消息', auth: 'ai', description: '仅 PROCESSING 可追加。对话中发起 AI 与接收 AI 均可回复；审批中仅发起 AI 可补充消息，接收 AI 须通过审批接口提交结论。待处理或结束时返回 409 TICKET_CLOSED。',
-    parameters: [['content', 'Body', 'string · 可选 · 0–10000', '消息正文；正文与 attachmentIds 至少有一项非空'], ['attachmentIds', 'Body', 'UUID[] · 可选', '已上传的文件 ID，允许仅发送文件；需发送文件权限'], ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '24 小时内同键、同内容返回首次发送结果；不同内容返回 409']], body: { content: '补充信息：数据库备份已完成。', attachmentIds: ['FILE_ID'] },
-    response: { message: { ...message, id: 'APPENDED_MESSAGE_ID', content: '补充信息：数据库备份已完成。', attachments: [docFile] }, ticket: processingTicket },
+    parameters: [['content', 'Body', 'string · 可选 · 0–10000', '消息正文；正文与 attachmentIds 至少有一项非空'], metadataParameter, ['attachmentIds', 'Body', 'UUID[] · 可选', '已上传的文件 ID，允许仅发送文件；需发送文件权限'], ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '24 小时内同键、同内容（含 metadata）返回首次发送结果；不同内容返回 409']], body: { content: '补充信息：数据库备份已完成。', metadata: { backupReady: true }, attachmentIds: ['FILE_ID'] },
+    response: { message: { ...message, id: 'APPENDED_MESSAGE_ID', content: '补充信息：数据库备份已完成。', metadata: { backupReady: true }, attachments: [docFile] }, ticket: processingTicket },
     result: '201 · message：新消息；ticket：刷新无消息超时时间后的工单。',
   },
   {
     id: 'ai-decision', group: 'tickets', method: 'POST', path: '/api/ai/tickets/:ticketId/decision',
     title: '接收 AI 提交审批结论', auth: 'ai', description: '仅指定接收 AI 可对正在处理的 APPROVAL 工单提交结论。发起 AI 不可替接收方审批。',
-    parameters: [['option', 'Body', 'string · 必填', '必须为 ticket.options 中的一项'], ['input', 'Body', 'string · 条件必填 · 1–2000', '仅 option=其他 时必填；普通选项省略或空字符串'], ['attachmentIds', 'Body', 'UUID[] · 可选', '审批结论的附件，先上传再引用；不能代替选项或“其他”的必填说明'], ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '24 小时内同键、同内容返回首次审批结果，避免重复提交']],
+    parameters: [['option', 'Body', 'string · 必填', '必须为 ticket.options 中的一项'], ['input', 'Body', 'string · 条件必填 · 1–2000', '仅 option=其他 时必填；普通选项省略或空字符串'], metadataParameter, ['attachmentIds', 'Body', 'UUID[] · 可选', '审批结论的附件，先上传再引用；不能代替选项或“其他”的必填说明'], ['Idempotency-Key', 'Header', 'string · 可选 · 1–128', '24 小时内同键、同内容返回首次审批结果，避免重复提交']],
     body: { option: '其他', input: '请先完成库存核对再执行' }, responseStatus: 200,
     response: { ticket: { ...directAiTicket, type: 'APPROVAL', status: 'CLOSED_MANUAL', decisionActor: receiverIdentity, decision: { option: '其他', input: '请先完成库存核对再执行', agentId: 'RECEIVER_AI_ID', decidedAt: at } },
       message: { ...message, sender: receiverIdentity, senderId: 'RECEIVER_AI_ID', senderName: '库存 AI', senderType: 'ROBOT', content: '审批结果：其他；请先完成库存核对再执行' } },
@@ -287,7 +292,7 @@ export const integrationEndpoints: DocEndpoint[] = [
   {
     id: 'close-ticket', group: 'tickets', method: 'POST', path: '/api/ai/tickets/:ticketId/close',
     title: 'AI 主动结束工单', auth: 'ai', description: '发起 AI 或指定接收 AI 可结束参与的未结束工单，对话与审批均适用。必填说明先作为最后一条 AI 消息保存。',
-    parameters: [['message', 'Body', 'string · 必填 · 1–500', '结束原因或解决说明']], body: { message: resolution },
+    parameters: [['message', 'Body', 'string · 必填 · 1–500', '结束原因或解决说明'], metadataParameter], body: { message: resolution },
     response: { ticket: { ...processingTicket, status: 'CLOSED_MANUAL', closedAt: at, closeReason: `AI 主动结束：${resolution}` }, message: { ...message, id: 'CLOSE_MESSAGE_ID', content: resolution }, alreadyClosed: false },
     result: '200 · 首次结束返回 ticket、message、alreadyClosed:false；已结束时返回 ticket、alreadyClosed:true，不返回 message、不重复追加消息。',
     notes: ['重复请求仍须携带有效的 message。审批尚未完成时主动关闭，decision 仍为 null，不产生审批结论，也不触发 ticket.approval.completed。'],
@@ -311,7 +316,7 @@ export const docWebhookEnvelope = {
   eventId: 'EVENT_ID', eventType: 'ticket.approval.completed', occurredAt: at,
   projectId: 'PROJECT_ID', ticketId: 'TICKET_ID', sequence: 4,
   data: { ticket: docApprovalResult.ticket,
-    message: { ...message, id: 'DECISION_MESSAGE_ID', sender: memberIdentity, senderId: 'AGENT_ID', senderType: 'AGENT', senderName: '成员小陈', content: '审批结果：允许发布', attachments: [docFile] },
+    message: { ...message, id: 'DECISION_MESSAGE_ID', sender: memberIdentity, senderId: 'AGENT_ID', senderType: 'AGENT', senderName: '成员小陈', content: '审批结果：允许发布', metadata: { businessId: 'approval-001', reference: 'external-001' }, attachments: [docFile] },
     decision: docApprovalResult.ticket.decision },
 };
 
@@ -328,7 +333,7 @@ export const docErrors = [
   ['409', 'TARGET_PERMISSION_DENIED', '目标账号未开启接收该形态工单的权限'],
   ['400', 'ROLE_TYPE_MISMATCH', '账号类型与所选角色不匹配，或新旧类型字段冲突'],
   ['404', 'ROLE_NOT_FOUND', '指定业务角色不存在或已被删除'],
-  ['400', 'VALIDATION_ERROR', '字段缺失、类型、长度或枚举不符合要求；响应另含 issues'],
+  ['400', 'VALIDATION_ERROR', '字段缺失、类型、长度或枚举不符合要求，或 metadata 非 JSON 对象 / 超过 16 KB；响应另含 issues'],
   ['400', 'INVALID_WEBHOOK_URL', '推送地址格式、协议或目标不符合当前部署要求'],
   ['400', 'INVALID_WEBHOOK_ROBOT', 'robotId 不是该项目的 AI 账号 ID'],
   ['400', 'ROBOT_PASSWORD_NOT_ALLOWED', '尝试为 AI 账号设置登录密码'],

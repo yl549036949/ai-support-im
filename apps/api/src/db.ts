@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type {
-  Account, Message, Project, ProjectAccessKey, ProjectWebhook, Role, SenderType, Ticket, TicketStatus, TicketView,
+  Account, Message, MessageMetadata, Project, ProjectAccessKey, ProjectWebhook, Role, SenderType, Ticket, TicketStatus, TicketView,
   WebhookDelivery, WebhookDeliveryContext, WebhookDeliveryStatus, WebhookEvent, WebhookEventType,
 } from './types.js';
 import { createToken, decryptAccountApiKey, encryptAccountApiKey, hashPassword, hashToken, verifyPassword } from './security.js';
@@ -13,6 +13,7 @@ import { RoleStore, RoleError, identity } from './roles.js';
 import { canReceive, hasPermission } from './permissions.js';
 import { removeRetiredColumns } from './migrations.js';
 import { FileStore } from './files.js';
+import { serializeMetadata } from './metadata.js';
 
 export class BusinessError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
@@ -86,6 +87,7 @@ function mapTicket(row: Row): Ticket {
 
 function mapMessage(row: Row): Message {
   return {
+    metadata: row.metadata ? JSON.parse(String(row.metadata)) as MessageMetadata : null,
     attachments: [],
     sender: row.sender_identity ? JSON.parse(String(row.sender_identity)) : null,
     id: String(row.id), ticketId: String(row.ticket_id), senderId: String(row.sender_id),
@@ -224,6 +226,7 @@ export class Store {
     }
     addColumns('tickets', { type: "TEXT NOT NULL DEFAULT 'CHAT'", options: "TEXT NOT NULL DEFAULT '[]'", decision: 'TEXT', transferred: 'INTEGER NOT NULL DEFAULT 0', waiting_expires_at: 'TEXT' });
     addColumns('tickets', { initiator_id: 'TEXT REFERENCES accounts(id)', target_account_id: 'TEXT REFERENCES accounts(id)' });
+    addColumns('messages', { metadata: 'TEXT' });
     this.db.exec('UPDATE tickets SET initiator_id = robot_id WHERE initiator_id IS NULL');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_tickets_initiator_status ON tickets(initiator_id, status); CREATE INDEX IF NOT EXISTS idx_tickets_target_status ON tickets(target_account_id, status)');
     // Older versions cleared the transfer marker on acceptance. Restore it for
@@ -582,7 +585,7 @@ export class Store {
     return this.updateAccount(id, projectId, input);
   }
 
-  createTicket(input: { projectId: string; robotId: string; initiatorId?: string; targetAccountId?: string; title: string; content: string; type?: Ticket['type']; options?: string[]; attachmentIds?: string[]; idempotencyKey?: string }): { ticket: Ticket; message: Message } {
+  createTicket(input: { projectId: string; robotId: string; initiatorId?: string; targetAccountId?: string; title: string; content: string; metadata?: MessageMetadata | null; type?: Ticket['type']; options?: string[]; attachmentIds?: string[]; idempotencyKey?: string }): { ticket: Ticket; message: Message } {
     const actorId = input.initiatorId ?? input.robotId, scope = `ticket.create:${input.projectId}`;
     const createdAt = now();
     const ticketId = randomUUID();
@@ -615,7 +618,7 @@ export class Store {
         JSON.stringify(input.type === 'APPROVAL' ? approvalOptions(input.options ?? []) : []),
         !automatic && project.waitingTimeoutMinutes ? new Date(Date.now() + project.waitingTimeoutMinutes * 60000).toISOString() : null,
         automatic ? createdAt : null, automatic ? new Date(Date.now() + project.idleTimeoutMinutes * 60000).toISOString() : null);
-      const message = this.insertMessage({ ticketId, senderId: initiator.id, senderType: initiator.role === 'ROBOT' ? 'ROBOT' : 'AGENT', senderName: initiator.displayName, content: input.content, attachmentIds: input.attachmentIds }, false);
+      const message = this.insertMessage({ ticketId, senderId: initiator.id, senderType: initiator.role === 'ROBOT' ? 'ROBOT' : 'AGENT', senderName: initiator.displayName, content: input.content, metadata: input.metadata, attachmentIds: input.attachmentIds }, false);
       const ticket = this.getTicket(ticketId)!;
       this.enqueueWebhookEvent({ projectId: project.id, ticketId, robotId, eventType: 'ticket.created', data: { ticket, message } });
       if (automatic) this.enqueueWebhookEvent({ projectId: project.id, ticketId, robotId, eventType: 'ticket.processing', data: { ticket, agent: { id: target.id, displayName: target.displayName, role: target.role } } });
@@ -774,8 +777,8 @@ export class Store {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
-  decideTicket(ticketId: string, agent: Account, option: string | null, input: string, attachmentIds: string[] = [], idempotencyKey?: string): { ticket: Ticket; message: Message } | null {
-    const scope = `ticket.decision:${ticketId}`, body = { option, input, attachmentIds };
+  decideTicket(ticketId: string, agent: Account, option: string | null, input: string, attachmentIds: string[] = [], idempotencyKey?: string, metadata?: MessageMetadata | null): { ticket: Ticket; message: Message } | null {
+    const scope = `ticket.decision:${ticketId}`, body = { option, input, attachmentIds, ...(metadata != null ? { metadata } : {}) };
     const replay = this.files.replay<{ ticket: Ticket; message: Message }>(agent.id, scope, idempotencyKey, body);
     if (replay) return replay;
     this.db.exec('BEGIN IMMEDIATE');
@@ -789,7 +792,7 @@ export class Store {
       const decision: NonNullable<Ticket['decision']> = { option, input, agentId: agent.id, decidedAt: now() };
       this.db.prepare('UPDATE tickets SET decision_identity = ? WHERE id = ?').run(JSON.stringify(identity(agent)), ticketId);
       const message = this.insertMessage({ ticketId, senderId: agent.id, senderType: agent.role === 'ROBOT' ? 'ROBOT' : 'AGENT', senderName: agent.displayName,
-        content: `审批结果：${[option, input].filter(Boolean).join('；')}`, attachmentIds }, false);
+        content: `审批结果：${[option, input].filter(Boolean).join('；')}`, metadata, attachmentIds }, false);
       this.db.prepare("UPDATE tickets SET decision = ?, status = 'CLOSED_MANUAL', closed_at = ?, close_reason = '审批已完成', last_message_at = ? WHERE id = ?")
         .run(JSON.stringify(decision), decision.decidedAt, message.createdAt, ticketId);
       const ticket = this.getTicket(ticketId)!;
@@ -802,18 +805,20 @@ export class Store {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
-  private insertMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; attachmentIds?: string[] }, touch = true): Message {
+  private insertMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; metadata?: MessageMetadata | null; attachmentIds?: string[] }, touch = true): Message {
+    const metadata = serializeMetadata(input.metadata);
     const sender = this.getAccount(input.senderId);
     const message: Message = {
+      metadata: metadata === null ? null : JSON.parse(metadata) as MessageMetadata,
       attachments: [],
       sender: identity(sender),
       senderAvatarUrl: sender?.avatarUrl, senderAvatarColor: sender?.avatarColor,
       id: randomUUID(), ticketId: input.ticketId, senderId: input.senderId, senderType: input.senderType,
       senderName: input.senderName, content: input.content, createdAt: now(),
     };
-    this.db.prepare(`INSERT INTO messages (id, ticket_id, sender_id, sender_type, sender_name, content, created_at, sender_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    this.db.prepare(`INSERT INTO messages (id, ticket_id, sender_id, sender_type, sender_name, content, created_at, sender_identity, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       message.id, message.ticketId, message.senderId, message.senderType, message.senderName,
-      message.content, message.createdAt, JSON.stringify(message.sender),
+      message.content, message.createdAt, JSON.stringify(message.sender), metadata,
     );
     if (input.attachmentIds?.length) {
       const ticket = this.getTicket(input.ticketId)!;
@@ -824,9 +829,9 @@ export class Store {
     return message;
   }
 
-  addMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; attachmentIds?: string[]; idempotencyKey?: string }): Message | null {
+  addMessage(input: { ticketId: string; senderId: string; senderType: SenderType; senderName: string; content: string; metadata?: MessageMetadata | null; attachmentIds?: string[]; idempotencyKey?: string }): Message | null {
     const scope = `message.create:${input.ticketId}`;
-    const body = { content: input.content, attachmentIds: input.attachmentIds ?? [] };
+    const body = { content: input.content, attachmentIds: input.attachmentIds ?? [], ...(input.metadata != null ? { metadata: input.metadata } : {}) };
     const replay = this.files.replay<Message>(input.senderId, scope, input.idempotencyKey, body);
     if (replay) return replay;
     const ticket = this.getTicket(input.ticketId);
@@ -919,6 +924,7 @@ export class Store {
     robotId: string;
     senderName: string;
     content: string;
+    metadata?: MessageMetadata | null;
   }): { ticket: Ticket; message: Message } | null {
     this.db.exec('BEGIN');
     try {
@@ -934,6 +940,7 @@ export class Store {
         senderType: 'ROBOT',
         senderName: input.senderName,
         content: input.content,
+        metadata: input.metadata,
       }, false);
       this.db.prepare('UPDATE tickets SET last_message_at = ? WHERE id = ?').run(message.createdAt, current.id);
       const ticketWithMessage = this.getTicket(current.id)!;

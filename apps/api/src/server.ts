@@ -11,6 +11,7 @@ import { RoleError } from './roles.js';
 import { FileError } from './files.js';
 import { FileStorage } from './file-storage.js';
 import { registerFileRoutes } from './file-routes.js';
+import { metadataSchema } from './metadata.js';
 import type { Account, Project, Ticket } from './types.js';
 import {
   assertWebhookConfiguration, createSigningSecret, encryptSigningSecret, decryptSigningSecret, validateWebhookUrl, WEBHOOK_EVENT_TYPES, WebhookDispatcher,
@@ -83,6 +84,7 @@ const projectAccountSchema = accountSchema.strict().superRefine((value, context)
 });
 const attachmentIdsSchema = z.array(z.string().uuid()).max(10).default([]).refine(ids => new Set(ids).size === ids.length, '附件不能重复');
 const ticketSchema = z.object({ title: z.string().trim().min(1).max(120), content: z.string().trim().min(1).max(10_000),
+  metadata: metadataSchema,
   attachmentIds: attachmentIdsSchema,
   targetAccountId: z.string().uuid().optional(),
   type: z.enum(['CHAT', 'APPROVAL']).default('CHAT'), options: z.array(z.string().trim().min(1).max(200)).min(2).max(11).optional(),
@@ -91,9 +93,10 @@ const ticketSchema = z.object({ title: z.string().trim().min(1).max(120), conten
   if (value.type === 'APPROVAL' && (!businessOptions || businessOptions.length < 2 || businessOptions.length > 10 || new Set(businessOptions).size !== businessOptions.length)) ctx.addIssue({ code: 'custom', message: '审批工单需要 2–10 个不重复的业务选项，“其他”由系统统一提供', path: ['options'] });
   if (value.type === 'CHAT' && value.options) ctx.addIssue({ code: 'custom', message: '对话工单不支持审批选项', path: ['options'] });
 });
-const messageSchema = z.object({ content: z.string().trim().max(10_000).default(''), attachmentIds: attachmentIdsSchema })
+const messageSchema = z.object({ content: z.string().trim().max(10_000).default(''), metadata: metadataSchema, attachmentIds: attachmentIdsSchema })
   .refine(value => Boolean(value.content || value.attachmentIds.length), '请输入消息或添加附件');
 const closeTicketSchema = z.preprocess(value => value ?? {}, z.object({
+  metadata: metadataSchema,
   message: z.preprocess(
     value => typeof value === 'string' ? value : '',
     z.string().trim().min(1, '结束工单前必须填写解决说明').max(500),
@@ -807,10 +810,10 @@ export function createApplication(options?: { store?: Store; webhookDispatcher?:
     try {
       requirePermission(req.account!, 'ai.decide');
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
-      const input = z.object({ option: z.string().trim().min(1).max(200), input: z.string().trim().max(2000).default(''), attachmentIds: attachmentIdsSchema }).strict().parse(req.body);
+      const input = z.object({ option: z.string().trim().min(1).max(200), input: z.string().trim().max(2000).default(''), metadata: metadataSchema, attachmentIds: attachmentIdsSchema }).strict().parse(req.body);
       requireFileSend(req.account!, input.attachmentIds);
       if (ticket.targetAccountId !== req.account!.id || ticket.assigneeId !== req.account!.id) throw new HttpError(403, '仅指定接收 AI 可审批', 'FORBIDDEN');
-      const result = store.decideTicket(ticket.id, req.account!, input.option, input.input, input.attachmentIds, requestKey(req));
+      const result = store.decideTicket(ticket.id, req.account!, input.option, input.input, input.attachmentIds, requestKey(req), input.metadata);
       if (!result) throw new HttpError(409, '当前工单无法提交审批', 'DECISION_CONFLICT');
       emitTicketEvent('message.created', result.ticket, result);
       emitTicketEvent('ticket.closed', result.ticket);
@@ -831,6 +834,7 @@ export function createApplication(options?: { store?: Store; webhookDispatcher?:
         robotId: req.account!.id,
         senderName: req.account!.displayName,
         content: input.message,
+        metadata: input.metadata,
       });
       if (!result) {
         const current = assertTicketAccess(store.getTicket(ticket.id), req.account!);
@@ -870,7 +874,7 @@ export function createApplication(options?: { store?: Store; webhookDispatcher?:
     try {
       requirePermission(req.account!, 'ticket.create');
       const input = z.object({ projectId: z.string().uuid().optional(), targetAccountId: z.string().uuid(), title: ticketSchema.shape.title,
-        content: ticketSchema.shape.content, attachmentIds: attachmentIdsSchema, type: z.literal('CHAT').default('CHAT') }).strict().parse(req.body);
+        content: ticketSchema.shape.content, metadata: metadataSchema, attachmentIds: attachmentIdsSchema, type: z.literal('CHAT').default('CHAT') }).strict().parse(req.body);
       const projectId = operatorProject(req.account!, input.projectId);
       if (!projectId) throw new HttpError(400, '请选择项目', 'PROJECT_REQUIRED');
       requireFileSend(req.account!, input.attachmentIds);
@@ -982,9 +986,9 @@ export function createApplication(options?: { store?: Store; webhookDispatcher?:
     try {
       requirePermission(req.account!, 'approval.decide');
       const ticket = assertTicketAccess(store.getTicket(routeParam(req, 'ticketId')), req.account!);
-      const input = z.object({ option: z.string().trim().min(1, '必须选择一项审批选项').max(200), input: z.string().trim().max(2000).default(''), attachmentIds: attachmentIdsSchema }).strict().parse(req.body);
+      const input = z.object({ option: z.string().trim().min(1, '必须选择一项审批选项').max(200), input: z.string().trim().max(2000).default(''), metadata: metadataSchema, attachmentIds: attachmentIdsSchema }).strict().parse(req.body);
       requireFileSend(req.account!, input.attachmentIds);
-      const result = store.decideTicket(ticket.id, req.account!, input.option, input.input, input.attachmentIds, requestKey(req));
+      const result = store.decideTicket(ticket.id, req.account!, input.option, input.input, input.attachmentIds, requestKey(req), input.metadata);
       if (!result) throw new HttpError(409, '当前工单无法提交审批', 'DECISION_CONFLICT');
       emitTicketEvent('message.created', result.ticket, result);
       emitTicketEvent('ticket.closed', result.ticket);

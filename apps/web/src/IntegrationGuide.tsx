@@ -143,6 +143,7 @@ export function IntegrationGuide({ renderCopy }: { renderCopy: CopyRenderer }) {
         <div className="doc-table-wrap"><table className="doc-table doc-events-table"><thead><tr><th>可订阅事件</th><th>触发时机</th><th>data 内容</th></tr></thead><tbody>{docWebhookEvents.map(([event, description, data]) => <tr key={event}><td><code>{event}</code></td><td>{description}</td><td>{data}</td></tr>)}</tbody></table></div>
         <div className="doc-protocol-notes">
           <p>文件沿用现有消息事件，无需新增订阅。data.message.attachments 包含文件名、大小、类型、SHA-256 和下载路径，不包含文件二进制；下载须另行携带具备权限的 AI API Key。</p>
+          <p>自定义字段沿用相同事件，通过 data.message.metadata 返回。字段名与内容由发送方自行定义，平台按 JSON 保存与传递，无需后台配置。未携带时为 null；升级前已产生的推送可能省略此字段。接收程序按双方约定处理，按 message.id 去重，重复投递或查询历史不会代表新的业务请求。</p>
           <p>审批完成分别产生结果消息、ticket.approval.completed、ticket.closed.manual 三个事件；企业成员结果消息为 ticket.message.agent，AI 结果消息为 ticket.message.robot。结论读取 data.decision 或 data.ticket.decision，各事件有独立 eventId，按工单记录是否已处理该结论。</p>
           <p>当配置限定某个 AI 时，该 AI 作为发起方或指定接收方的工单均匹配。人发给 AI 的首条消息在 ticket.created.data.message 中，senderType 为 AGENT；创建时不会另发一条消息事件。</p>
           <p>数据中的 actor（如有）是该次操作发生时的身份摘要；agent 字段保持兼容并补齐角色资料。角色变更不改写已生成事件。限定 AI 的推送会检查该 AI 当前的工单读取权限，撤销后停止产生及投递相关通知；项目级推送仍由项目接入配置控制。</p>
@@ -199,8 +200,10 @@ export function IntegrationGuide({ renderCopy }: { renderCopy: CopyRenderer }) {
           ['id / ticketId', 'string', '消息 ID / 所属工单 ID'], ['senderId / senderName', 'string', '发送者 ID / 消息保存时的展示名称'],
           ['senderType', 'ROBOT / AGENT / SYSTEM', 'AI / 企业成员 / 系统流转记录'], ['content', 'string', '消息正文；纯文件消息为空字符串，创建工单正文保存为首条消息'],
           ['attachments', 'object[]', '附件数组，无附件为 []。每项含 id、name、size（字节）、extension、mimeType、sha256、downloadPath；路径为平台内相对路径，下载仍须鉴权'],
+          ['metadata', 'object | null', '本条消息的自定义 JSON 对象；字段名与内容由发送方定义，可嵌套，字段数量不单独限制。序列化后 UTF-8 最多 16384 字节（16 KB）。未填写或旧消息为 null'],
           ['createdAt', 'string', '消息时间'], ['senderAvatarUrl / senderAvatarColor', '可选', '发送者当前头像 / 默认头像色块'],
         ]} />
+        <div className="doc-protocol-notes"><p>创建工单、追加消息、提交审批结论及 AI 结束说明均可携带 metadata；发送后保存在对应 message 上，查询、实时通知及含消息的 Webhook 一同返回。字段不会自动继承到下一条消息，也不会覆盖账号身份、工单状态或正式审批结论。正文、附件与审批的必填规则不变；无需创建字段模板或配置自动化规则。</p></div>
       </section>
 
       <section className="docs-section" id="doc-errors">
